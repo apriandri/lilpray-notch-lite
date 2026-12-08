@@ -11,6 +11,13 @@
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
 #define NTDDI_VERSION 0x0A000000
+// NOMINMAX: windows.h defines max()/min() macros that break std::max/std::min
+// (MSVC error C2589 at every std::max/std::min call site).
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+// C++/WinRT in C++17 mode pulls in <experimental/coroutine>; MSVC 14.52
+// rejects it with STL1011 (C2338) unless this is defined.
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 
 #include <windows.h>
 #include <windowsx.h>
