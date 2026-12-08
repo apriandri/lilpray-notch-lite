@@ -1,0 +1,26 @@
+name: Build Lilpray Notch Lite
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile (native C++, static CRT, no installer)
+        run: |
+          cl.exe /nologo /EHsc /std:c++17 /O2 /MT /DUNICODE /D_UNICODE /FeLilprayNotchLite.exe main.cpp /link /SUBSYSTEM:WINDOWS windowsapp.lib gdiplus.lib user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: lilpray-notch-lite-exe
+          path: LilprayNotchLite.exe
