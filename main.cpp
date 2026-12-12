@@ -1,17 +1,20 @@
-// Lilpray Notch Lite v2 - native C++ (Win32 + Direct2D + DirectWrite + WIC
+// Lilpray Notch Lite v3 - native C++ (Win32 + Direct2D + DirectWrite + WIC
 // + C++/WinRT), no external libraries.
-// Design follows Nusa (https://rama2555.github.io/nusa/): black notch #000000,
-// 420x140 expanded (radius 32), 320x40 collapsed, Segoe UI Variable Text,
-// green ring #30C759, white progress bar. Only two features: clock + Now Playing.
+// Only two features: clock + Now Playing.
 //
-// v2 rendering (replaces the coarse GDI+ v1): the window is WS_EX_LAYERED and
-// every frame is drawn with Direct2D into a 32bpp premultiplied DIB, then
-// presented with UpdateLayeredWindow (per-pixel alpha). Rounded corners,
-// text, icons and artwork are therefore anti-aliased against a transparent
-// background - no window region, no jagged edges, plus a soft layered shadow.
-// Text is DirectWrite (grayscale AA, correct for alpha surfaces; ClearType
-// is not). Artwork thumbnails are decoded with WIC on the UI thread from the
-// raw bytes the SMTC worker fetched.
+// v3 styling ("like a real notch", approved from preview): the notch is
+// flush with the top edge of the screen (y = 0, no gap, not a floating
+// card), with concave (inverted) top corner fillets like a MacBook notch /
+// Dynamic Island and large rounded bottom corners. Collapsed is a slim
+// 308x38 pill (mini artwork, clock, track, green equalizer); expanded is
+// 430x182 (ring + date/time + equalizer header, 64px artwork, progress,
+// white circular play/pause button). The shape is one ID2D1PathGeometry
+// used for fill, content clip, shadow and hit-testing, so the concave
+// fillets are click-through exactly where they are transparent.
+//
+// Rendering (v2): WS_EX_LAYERED window, Direct2D into a 32bpp premultiplied
+// DIB, UpdateLayeredWindow per-pixel alpha; DirectWrite text (grayscale AA);
+// artwork decoded with WIC on the UI thread from raw SMTC thumbnail bytes.
 //
 // Build: cl.exe /nologo /EHsc /std:c++17 /O2 /MT /DUNICODE /D_UNICODE main.cpp
 //   /link /SUBSYSTEM:WINDOWS windowsapp.lib user32.lib gdi32.lib shell32.lib
@@ -81,12 +84,19 @@ constexpr wchar_t kAppName[] = L"LilprayNotchLite";
 constexpr wchar_t kRunKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-constexpr float kCollapsedW = 320.0f;  // logical px, Nusa-style compact pill
-constexpr float kCollapsedH = 40.0f;
-constexpr float kExpandedW = 420.0f;   // Nusa Music mode
-constexpr float kExpandedH = 140.0f;
-constexpr float kExpandedRadius = 32.0f;  // Nusa corner radius
-constexpr float kShadowPad = 18.0f;  // transparent window padding for shadow
+constexpr float kCollapsedW = 308.0f;  // logical px, slim pill (v3 preview)
+constexpr float kCollapsedH = 38.0f;
+constexpr float kExpandedW = 430.0f;
+constexpr float kExpandedH = 182.0f;
+constexpr float kCollapsedBottomRadius = 22.0f;  // rounded bottom corners
+constexpr float kExpandedBottomRadius = 36.0f;
+constexpr float kCollapsedFillet = 14.0f;  // concave top corner fillets
+constexpr float kExpandedFillet = 16.0f;
+// Transparent window padding: room for the concave fillets + shadow on the
+// sides and below. Top padding is ZERO: the notch is flush with the top
+// edge of the screen, so nothing may be drawn (or shadowed) above y = 0.
+constexpr float kPadX = 30.0f;
+constexpr float kPadBottom = 20.0f;
 constexpr int kAnimDurationMs = 300;  // spring-like, ~250-350 ms
 constexpr int kCollapseDelayMs = 1500;
 
@@ -574,15 +584,15 @@ static bool EnsureFactories() {
         const DWRITE_FONT_WEIGHT kReg = DWRITE_FONT_WEIGHT_NORMAL;
         const DWRITE_TEXT_ALIGNMENT kLeft = DWRITE_TEXT_ALIGNMENT_LEADING;
         const DWRITE_TEXT_ALIGNMENT kRight = DWRITE_TEXT_ALIGNMENT_TRAILING;
-        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.headerDate);
-        CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.headerTime);
-        CreateTextFormat(family, 15.0f, kSemi, kLeft, g_formats.title);
-        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.artist);
-        CreateTextFormat(family, 10.5f, kReg, kLeft, g_formats.caption);
-        CreateTextFormat(family, 10.0f, kReg, kLeft, g_formats.tinyLeft);
-        CreateTextFormat(family, 10.0f, kReg, kRight, g_formats.tinyRight);
+        CreateTextFormat(family, 12.5f, kReg, kLeft, g_formats.headerDate);
+        CreateTextFormat(family, 14.0f, kSemi, kLeft, g_formats.headerTime);
+        CreateTextFormat(family, 16.0f, kSemi, kLeft, g_formats.title);
+        CreateTextFormat(family, 12.5f, kReg, kLeft, g_formats.artist);
+        CreateTextFormat(family, 11.0f, kReg, kLeft, g_formats.caption);
+        CreateTextFormat(family, 11.0f, kReg, kLeft, g_formats.tinyLeft);
+        CreateTextFormat(family, 11.0f, kReg, kRight, g_formats.tinyRight);
         CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.collapsedTime);
-        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.collapsedText);
+        CreateTextFormat(family, 12.0f, kReg, kLeft, g_formats.collapsedText);
     }
     return g_d2dFactory && g_dwriteFactory && g_formats.title;
 }
@@ -685,11 +695,6 @@ static void FillRounded(const FRect& rc, float radius) {
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc.ToD2D(), r, r);
     g_rt->FillRoundedRectangle(&rr, g_brush.Get());
 }
-static void StrokeRounded(const FRect& rc, float radius, float width) {
-    const float r = std::max(0.0f, std::min(radius, std::min(rc.w, rc.h) / 2.0f));
-    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc.ToD2D(), r, r);
-    g_rt->DrawRoundedRectangle(&rr, g_brush.Get(), width);
-}
 static void FillTriangle(float x1, float y1, float x2, float y2, float x3,
                          float y3) {
     ComPtr<ID2D1PathGeometry> geometry;
@@ -780,16 +785,15 @@ static void EnsureArtworkBitmap(const MediaState& media) {
 
 // ---------------------------------------------------------------- layout
 // Button hit rects in notch-local logical px (expanded layout). Drawing and
-// hit-testing both use this, so they can never drift apart.
+// hit-testing both use this, so they can never drift apart. Play/pause is
+// the 42px white circle; its hit rect is a little larger (48px).
 static void GetButtonRects(FRect& prev, FRect& play, FRect& next) {
-    const float cy = 124.0f;
+    const float cy = 150.0f;
     const float cx = kExpandedW / 2.0f;
-    const float spacing = 48.0f;
-    const float bw = 40.0f;
-    const float bh = 28.0f;
-    prev = FRect{cx - spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh};
-    play = FRect{cx - bw / 2.0f, cy - bh / 2.0f, bw, bh};
-    next = FRect{cx + spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh};
+    const float spacing = 64.0f;
+    prev = FRect{cx - spacing - 22.0f, cy - 22.0f, 44.0f, 44.0f};
+    play = FRect{cx - 24.0f, cy - 24.0f, 48.0f, 48.0f};
+    next = FRect{cx + spacing - 22.0f, cy - 22.0f, 44.0f, 44.0f};
 }
 
 static MediaState SnapshotMedia() {
@@ -811,8 +815,12 @@ static double DisplayPosition(const MediaState& media) {
 
 // ---------------------------------------------------------------- drawing
 static void DrawEqualizer(float x, float y, float maxH, bool playing) {
-    SetBrushWhite(playing ? 1.0f : 0.45f);
-    const float barW = 2.5f;
+    if (playing) {
+        SetBrush(0x30 / 255.0f, 0xC7 / 255.0f, 0x59 / 255.0f, 1.0f);  // #30C759
+    } else {
+        SetBrushWhite(0.35f);  // dim grey when paused / no media
+    }
+    const float barW = 3.0f;
     const float gap = 2.5f;
     const double tSec = static_cast<double>(GetTickCount64()) / 1000.0;
     for (int i = 0; i < 5; ++i) {
@@ -824,6 +832,8 @@ static void DrawEqualizer(float x, float y, float maxH, bool playing) {
         FillRounded(FRect{x + i * (barW + gap), y + maxH - h, barW, h}, barW / 2.0f);
     }
 }
+// Total equalizer width: 5 bars of 3px + 4 gaps of 2.5px.
+constexpr float kEqualizerW = 25.0f;
 
 static void DrawRing(float cx, float cy, bool playing) {
     if (playing) {
@@ -831,97 +841,49 @@ static void DrawRing(float cx, float cy, bool playing) {
     } else {
         SetBrushWhite(0.35f);
     }
-    const D2D1_ELLIPSE ring = D2D1::Ellipse(D2D1::Point2F(cx, cy), 9.0f, 9.0f);
-    g_rt->DrawEllipse(&ring, g_brush.Get(), 2.5f);
-    const D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 2.5f);
+    const D2D1_ELLIPSE ring = D2D1::Ellipse(D2D1::Point2F(cx, cy), 11.0f, 11.0f);
+    g_rt->DrawEllipse(&ring, g_brush.Get(), 2.0f);
+    const D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f);
     g_rt->FillEllipse(&dot, g_brush.Get());
 }
 
-static void DrawPrevIcon(float cx, float cy, float size) {
-    SetBrushWhite(1.0f);
+static void DrawPrevIcon(float cx, float cy, float size, float alpha) {
+    SetBrushWhite(alpha);
     const float half = size / 2.0f;
-    FillRounded(FRect{cx - half, cy - half, 2.5f, size}, 1.0f);
-    FillTriangle(cx + half, cy - half, cx + half, cy + half, cx - half + 4.5f, cy);
+    FillRounded(FRect{cx - half, cy - half, 3.0f, size}, 1.0f);
+    FillTriangle(cx + half, cy - half, cx + half, cy + half, cx - half + 5.0f, cy);
 }
-static void DrawNextIcon(float cx, float cy, float size) {
-    SetBrushWhite(1.0f);
+static void DrawNextIcon(float cx, float cy, float size, float alpha) {
+    SetBrushWhite(alpha);
     const float half = size / 2.0f;
-    FillRounded(FRect{cx + half - 2.5f, cy - half, 2.5f, size}, 1.0f);
-    FillTriangle(cx - half, cy - half, cx - half, cy + half, cx + half - 4.5f, cy);
+    FillRounded(FRect{cx + half - 3.0f, cy - half, 3.0f, size}, 1.0f);
+    FillTriangle(cx - half, cy - half, cx - half, cy + half, cx + half - 5.0f, cy);
 }
-static void DrawPlayPauseIcon(float cx, float cy, float size, bool isPlaying) {
-    SetBrushWhite(1.0f);
+// Play/pause glyph. dark=true draws it black (inside the white circle).
+static void DrawPlayPauseIcon(float cx, float cy, float size, bool isPlaying,
+                              bool dark, float alpha) {
+    if (dark) {
+        SetBrush(0.0f, 0.0f, 0.0f, alpha);
+    } else {
+        SetBrushWhite(alpha);
+    }
     const float half = size / 2.0f;
     if (isPlaying) {
-        FillRounded(FRect{cx - 6.5f, cy - half, 4.0f, size}, 1.5f);
-        FillRounded(FRect{cx + 2.5f, cy - half, 4.0f, size}, 1.5f);
+        FillRounded(FRect{cx - 7.0f, cy - half, 4.5f, size}, 1.5f);
+        FillRounded(FRect{cx + 2.5f, cy - half, 4.5f, size}, 1.5f);
     } else {
-        FillTriangle(cx - half + 2.5f, cy - half, cx - half + 2.5f, cy + half,
+        FillTriangle(cx - half + 3.0f, cy - half, cx - half + 3.0f, cy + half,
                      cx + half, cy);
     }
 }
 
-// ox,oy = notch origin (includes shadow pad). Layout is the fixed 320x40
-// collapsed design; during animation it is centered in the current size.
-static void PaintCollapsed(float ox, float oy, const MediaState& media,
-                           const SYSTEMTIME& st) {
-    const std::wstring time = FormatClockHHMM(st);
-    const float timeX = ox + 16.0f;
-    SetBrushWhite(1.0f);
-    DrawTextLine(time, g_formats.collapsedTime.Get(),
-                 FRect{timeX, oy, 70.0f, kCollapsedH});
-    const float timeW = MeasureText(time, g_formats.collapsedTime.Get());
-    const float sepX = timeX + timeW + 10.0f;
-    // Small separator dot between clock and track.
-    SetBrushWhite(0.35f);
-    const D2D1_ELLIPSE dot =
-        D2D1::Ellipse(D2D1::Point2F(sepX - 5.0f, oy + kCollapsedH / 2.0f),
-                      1.5f, 1.5f);
-    g_rt->FillEllipse(&dot, g_brush.Get());
-
-    const float eqW = media.isPlaying ? 34.0f : 14.0f;
-    const float textW = std::max(0.0f, ox + kCollapsedW - sepX - eqW);
-    if (media.hasSession && !media.title.empty()) {
-        std::wstring text = media.title;
-        if (!media.artist.empty()) text += L"  \u2022  " + media.artist;
-        SetBrushWhite(0.92f);
-        DrawTextLine(text, g_formats.collapsedText.Get(),
-                     FRect{sepX, oy, textW, kCollapsedH});
-    } else {
-        SetBrushWhite(0.5f);
-        DrawTextLine(L"Tidak ada media diputar", g_formats.collapsedText.Get(),
-                     FRect{sepX, oy, textW, kCollapsedH});
-    }
-    if (media.isPlaying) {
-        DrawEqualizer(ox + kCollapsedW - 28.0f, oy + 13.0f, 14.0f, true);
-    }
-}
-
-// Fixed 420x140 expanded design (Nusa), drawn at origin ox,oy and clipped to
-// the current notch shape by the caller during animation.
-static void PaintExpanded(float ox, float oy, const MediaState& media,
-                          const SYSTEMTIME& st) {
-    // Header: ring (left), date + bold time (center), equalizer (right).
-    DrawRing(ox + 27.0f, oy + 20.0f, media.isPlaying);
-    const std::wstring date = FormatDateShort(st);
-    const std::wstring time = FormatClockHHMM(st);
-    const float dateW = MeasureText(date, g_formats.headerDate.Get());
-    const float timeW = MeasureText(time, g_formats.headerTime.Get());
-    const float headerW = dateW + 8.0f + timeW;
-    float hx = ox + (kExpandedW - headerW) / 2.0f;
-    SetBrushWhite(0.55f);
-    DrawTextLine(date, g_formats.headerDate.Get(), FRect{hx, oy + 8.0f, dateW + 2.0f, 24.0f});
-    hx += dateW + 8.0f;
-    SetBrushWhite(1.0f);
-    DrawTextLine(time, g_formats.headerTime.Get(), FRect{hx, oy + 8.0f, timeW + 2.0f, 24.0f});
-    DrawEqualizer(ox + kExpandedW - 38.0f, oy + 13.0f, 14.0f, media.isPlaying);
-
-    // Artwork 62x62, rounded ~8px, cover-cropped, left below the header.
-    const FRect art{ox + 16.0f, oy + 36.0f, 62.0f, 62.0f};
+// Artwork (or placeholder) cover-cropped into a rounded rect. Shared by the
+// 64px expanded artwork and the 22px collapsed mini artwork.
+static void DrawArtwork(const FRect& art, float radius) {
     if (g_artworkBitmap) {
         ComPtr<ID2D1RoundedRectangleGeometry> clip;
         if (SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
-                D2D1::RoundedRect(art.ToD2D(), 8.0f, 8.0f), &clip))) {
+                D2D1::RoundedRect(art.ToD2D(), radius, radius), &clip))) {
             g_rt->PushLayer(
                 D2D1::LayerParameters(art.ToD2D(), clip.Get()),
                 g_artworkLayer.Get());
@@ -940,27 +902,84 @@ static void PaintExpanded(float ox, float oy, const MediaState& media,
             g_rt->DrawBitmap(g_artworkBitmap.Get(), art.ToD2D(), 1.0f,
                              D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
             g_rt->PopLayer();
+            return;
         }
-    } else {
-        SetBrush(38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 1.0f);
-        FillRounded(art, 8.0f);
-        // Music-note hint: stem + head, dim white.
-        SetBrushWhite(0.35f);
-        FillRounded(FRect{art.CenterX() + 5.0f, art.CenterY() - 13.0f, 2.5f, 20.0f}, 1.0f);
-        const D2D1_ELLIPSE head = D2D1::Ellipse(
-            D2D1::Point2F(art.CenterX() + 1.0f, art.CenterY() + 8.0f), 6.5f, 5.0f);
-        g_rt->FillEllipse(&head, g_brush.Get());
     }
+    // Placeholder: dark grey tile + dim music note, scaled to the tile.
+    SetBrush(38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 1.0f);
+    FillRounded(art, radius);
+    const float k = art.w / 64.0f;
+    SetBrushWhite(0.35f);
+    FillRounded(FRect{art.CenterX() + 5.0f * k, art.CenterY() - 13.0f * k,
+                      std::max(1.5f, 2.5f * k), 20.0f * k},
+                1.0f);
+    const D2D1_ELLIPSE head = D2D1::Ellipse(
+        D2D1::Point2F(art.CenterX() + 1.0f * k, art.CenterY() + 8.0f * k),
+        6.5f * k, 5.0f * k);
+    g_rt->FillEllipse(&head, g_brush.Get());
+}
+
+// ox,oy = notch origin. Fixed 308x38 collapsed pill: mini artwork, clock,
+// track (ellipsis), green equalizer. Drawn top-anchored during animation.
+static void PaintCollapsed(float ox, float oy, const MediaState& media,
+                           const SYSTEMTIME& st) {
+    DrawArtwork(FRect{ox + 14.0f, oy + 8.0f, 22.0f, 22.0f}, 6.0f);
+
+    const std::wstring time = FormatClockHHMM(st);
+    const float timeX = ox + 44.0f;
+    SetBrushWhite(1.0f);
+    DrawTextLine(time, g_formats.collapsedTime.Get(),
+                 FRect{timeX, oy, 60.0f, kCollapsedH});
+    const float timeW = MeasureText(time, g_formats.collapsedTime.Get());
+    const float textX = timeX + timeW + 10.0f;
+    const float eqX = ox + kCollapsedW - 16.0f - kEqualizerW;
+    const float textW = std::max(0.0f, eqX - 8.0f - textX);
+    if (media.hasSession && !media.title.empty()) {
+        std::wstring text = media.title;
+        if (!media.artist.empty()) text += L"  \u2014  " + media.artist;
+        SetBrushWhite(0.75f);
+        DrawTextLine(text, g_formats.collapsedText.Get(),
+                     FRect{textX, oy, textW, kCollapsedH});
+    } else {
+        SetBrushWhite(0.5f);
+        DrawTextLine(L"Tidak ada media diputar", g_formats.collapsedText.Get(),
+                     FRect{textX, oy, textW, kCollapsedH});
+    }
+    DrawEqualizer(eqX, oy + 12.0f, 14.0f, media.isPlaying);
+}
+
+// Fixed 430x182 expanded design, drawn at origin ox,oy and clipped to the
+// current notch shape by the caller during animation.
+static void PaintExpanded(float ox, float oy, const MediaState& media,
+                          const SYSTEMTIME& st) {
+    // Header: ring (left), date + bold time (center), equalizer (right).
+    DrawRing(ox + 35.0f, oy + 22.0f, media.isPlaying);
+    const std::wstring date = FormatDateShort(st);
+    const std::wstring time = FormatClockHHMM(st);
+    const float dateW = MeasureText(date, g_formats.headerDate.Get());
+    const float timeW = MeasureText(time, g_formats.headerTime.Get());
+    const float headerW = dateW + 8.0f + timeW;
+    float hx = ox + (kExpandedW - headerW) / 2.0f;
+    SetBrushWhite(0.55f);
+    DrawTextLine(date, g_formats.headerDate.Get(), FRect{hx, oy + 10.0f, dateW + 2.0f, 24.0f});
+    hx += dateW + 8.0f;
+    SetBrushWhite(1.0f);
+    DrawTextLine(time, g_formats.headerTime.Get(), FRect{hx, oy + 10.0f, timeW + 2.0f, 24.0f});
+    DrawEqualizer(ox + kExpandedW - 22.0f - kEqualizerW, oy + 14.0f, 16.0f,
+                  media.isPlaying);
+
+    // Artwork 64x64, radius 14, left below the header.
+    DrawArtwork(FRect{ox + 22.0f, oy + 42.0f, 64.0f, 64.0f}, 14.0f);
 
     // Title / artist+album / source app, right of the artwork.
-    const float textX = ox + 90.0f;
-    const float textW = kExpandedW - 90.0f - 16.0f;
+    const float textX = ox + 102.0f;
+    const float textW = kExpandedW - 102.0f - 22.0f;
     const std::wstring title =
         media.hasSession && !media.title.empty() ? media.title
                                                  : L"Tidak ada media diputar";
     SetBrushWhite(1.0f);
     DrawTextLine(title, g_formats.title.Get(),
-                 FRect{textX, oy + 38.0f, textW, 22.0f});
+                 FRect{textX, oy + 44.0f, textW, 24.0f});
     std::wstring sub;
     if (media.hasSession) {
         sub = media.artist;
@@ -973,73 +992,148 @@ static void PaintExpanded(float ox, float oy, const MediaState& media,
     if (!sub.empty()) {
         SetBrushWhite(0.55f);
         DrawTextLine(sub, g_formats.artist.Get(),
-                     FRect{textX, oy + 60.0f, textW, 18.0f});
+                     FRect{textX, oy + 68.0f, textW, 18.0f});
     }
     if (media.hasSession && !media.sourceApp.empty()) {
-        SetBrushWhite(0.40f);
+        SetBrushWhite(0.38f);
         DrawTextLine(media.sourceApp, g_formats.caption.Get(),
-                     FRect{textX, oy + 78.0f, textW, 16.0f});
+                     FRect{textX, oy + 86.0f, textW, 16.0f});
     }
 
-    // Progress bar (4px, white fill on rgba .22 track).
+    // Progress bar (5px, white fill on rgba .18 track).
     const double pos = DisplayPosition(media);
     const double dur = media.durationSec;
-    const FRect bar{ox + 16.0f, oy + 106.0f, kExpandedW - 32.0f, 4.0f};
-    SetBrushWhite(0.22f);
-    FillRounded(bar, 2.0f);
+    const FRect bar{ox + 22.0f, oy + 120.0f, kExpandedW - 44.0f, 5.0f};
+    SetBrushWhite(0.18f);
+    FillRounded(bar, 2.5f);
     if (dur > 0.0) {
         const double frac = std::max(0.0, std::min(1.0, pos / dur));
         if (frac > 0.0) {
             const float fillW =
                 std::max(bar.h, static_cast<float>(bar.w * frac));
             SetBrushWhite(1.0f);
-            FillRounded(FRect{bar.x, bar.y, fillW, bar.h}, 2.0f);
+            FillRounded(FRect{bar.x, bar.y, fillW, bar.h}, 2.5f);
         }
     }
 
     // Bottom row: elapsed (left), controls (center), remaining (right).
-    // Dots pagination is intentionally omitted: one panel only, and the
-    // bottom row is already used by the controls.
     const std::wstring elapsed = dur > 0.0 ? FormatDuration(pos, false) : L"00:00";
     const std::wstring remaining =
         dur > 0.0 ? FormatDuration(dur - pos, true) : L"-00:00";
     SetBrushWhite(0.55f);
     DrawTextLine(elapsed, g_formats.tinyLeft.Get(),
-                 FRect{ox + 16.0f, oy + 112.0f, 60.0f, 24.0f});
+                 FRect{ox + 22.0f, oy + 138.0f, 60.0f, 24.0f});
     DrawTextLine(remaining, g_formats.tinyRight.Get(),
-                 FRect{ox + kExpandedW - 76.0f, oy + 112.0f, 60.0f, 24.0f});
+                 FRect{ox + kExpandedW - 82.0f, oy + 138.0f, 60.0f, 24.0f});
 
+    // Controls. Without a session they stay visible but dimmed (as in the
+    // v2 screenshot); clicks are still sent and simply do nothing.
+    const float ctrlAlpha = media.hasSession ? 1.0f : 0.35f;
     FRect prev, play, next;
     GetButtonRects(prev, play, next);
     const FRect buttons[3] = {prev, play, next};
     for (int i = 0; i < 3; ++i) {
+        if (i == 1) continue;  // play hover grows its circle instead
         if (g_hoverButton == i && !g_animating) {
             SetBrushWhite(0.10f);
             const D2D1_ELLIPSE hl = D2D1::Ellipse(
                 D2D1::Point2F(ox + buttons[i].CenterX(),
                                oy + buttons[i].CenterY()),
-                17.0f, 17.0f);
+                20.0f, 20.0f);
             g_rt->FillEllipse(&hl, g_brush.Get());
         }
     }
-    const float iconSize = 18.0f;
-    DrawPrevIcon(ox + prev.CenterX(), oy + prev.CenterY(), iconSize);
-    DrawPlayPauseIcon(ox + play.CenterX(), oy + play.CenterY(), iconSize,
-                      media.isPlaying);
-    DrawNextIcon(ox + next.CenterX(), oy + next.CenterY(), iconSize);
+    DrawPrevIcon(ox + prev.CenterX(), oy + prev.CenterY(), 20.0f,
+                 0.92f * ctrlAlpha);
+    DrawNextIcon(ox + next.CenterX(), oy + next.CenterY(), 20.0f,
+                 0.92f * ctrlAlpha);
+    // Play/pause: white circle (42px, grows slightly on hover), black glyph.
+    const bool playHover = g_hoverButton == 1 && !g_animating;
+    const float playR = playHover ? 22.5f : 21.0f;
+    SetBrushWhite(ctrlAlpha);
+    const D2D1_ELLIPSE circle = D2D1::Ellipse(
+        D2D1::Point2F(ox + play.CenterX(), oy + play.CenterY()), playR, playR);
+    g_rt->FillEllipse(&circle, g_brush.Get());
+    DrawPlayPauseIcon(ox + play.CenterX(), oy + play.CenterY(), 18.0f,
+                      media.isPlaying, true, ctrlAlpha);
 }
 
-// Soft shadow: stacked translucent rounded rects, larger and fainter the
-// further out, offset slightly downward. Cheap, no D2D effects needed.
-static void DrawShadow(const FRect& notch, float radius) {
-    for (int i = 14; i >= 1; --i) {
-        // Largest layer reaches ~16px past the notch: inside the 18px pad,
-        // so the shadow fades out before the window edge instead of clipping.
-        const float grow = static_cast<float>(i) * 1.05f;
-        const FRect rc{notch.x - grow, notch.y - grow * 0.55f + i * 0.25f,
-                       notch.w + grow * 2.0f, notch.h + grow * 1.40f};
-        SetBrush(0.0f, 0.0f, 0.0f, 0.020f);
-        FillRounded(rc, radius + grow);
+// ---------------------------------------------------------------- notch shape
+// How far the current size is from collapsed (0) to expanded (1); drives
+// the bottom radius and fillet interpolation during the morph animation.
+static float ExpandFraction() {
+    return Clamp01((g_currentH - kCollapsedH) / (kExpandedH - kCollapsedH));
+}
+static float CurrentBottomRadius() {
+    const float f = ExpandFraction();
+    return kCollapsedBottomRadius +
+           (kExpandedBottomRadius - kCollapsedBottomRadius) * f;
+}
+static float CurrentFillet() {
+    const float f = ExpandFraction();
+    return kCollapsedFillet + (kExpandedFillet - kCollapsedFillet) * f;
+}
+
+// The notch outline as one path: flat top edge extending a fillet-width
+// past each side, concave (inverted) quarter-circle fillets down to the
+// vertical sides, large rounded bottom corners. `notch` is the main body
+// (its top is y = 0, flush with the screen edge); the fillets reach
+// fillet px beyond notch.x / notch.Right() at the top only.
+static bool CreateNotchGeometry(const FRect& notch, float bottomRadius,
+                                float fillet,
+                                ComPtr<ID2D1PathGeometry>& out) {
+    if (FAILED(g_d2dFactory->CreatePathGeometry(&out))) return false;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(out->Open(&sink))) return false;
+    const float x = notch.x;
+    const float y = notch.y;
+    const float r = notch.Right();
+    const float b = notch.Bottom();
+    const float br = std::max(0.0f, std::min(bottomRadius, notch.h));
+    const D2D1_SIZE_F filletSize = D2D1::SizeF(fillet, fillet);
+    const D2D1_SIZE_F cornerSize = D2D1::SizeF(br, br);
+    // Start at the outer end of the left fillet, walk clockwise.
+    sink->BeginFigure(D2D1::Point2F(x - fillet, y), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(r + fillet, y));  // flat top, screen edge
+    // Right concave fillet: center (r + fillet, y + fillet), top -> left
+    // point through the top-left quadrant (counter-clockwise on screen).
+    sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(r, y + fillet), filletSize, 0.0f,
+                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                  D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(r, b - br));  // right side
+    sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(r - br, b), cornerSize, 0.0f,
+                                  D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                  D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(x + br, b));  // bottom
+    sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(x, b - br), cornerSize, 0.0f,
+                                  D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                  D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(x, y + fillet));  // left side
+    // Left concave fillet: center (x - fillet, y + fillet), right -> top
+    // point through the top-right quadrant (counter-clockwise on screen).
+    sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(x - fillet, y), filletSize, 0.0f,
+                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                  D2D1_ARC_SIZE_SMALL));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    return SUCCEEDED(sink->Close());
+}
+
+// Soft shadow: stacked translucent copies of the notch shape, grown to the
+// sides and downward only (top stays at y = 0, so no shadow ever appears
+// above the screen edge). Largest layer reaches ~10px past the body and
+// ~26px past the fillet tip: inside kPadX (30) / kPadBottom (20), so it
+// fades out before the window edge instead of clipping.
+static void DrawShadow(const FRect& notch, float bottomRadius, float fillet) {
+    for (int i = 12; i >= 1; --i) {
+        const float grow = static_cast<float>(i) * 0.85f;
+        const FRect rc{notch.x - grow, notch.y, notch.w + grow * 2.0f,
+                       notch.h + grow};
+        ComPtr<ID2D1PathGeometry> shape;
+        if (!CreateNotchGeometry(rc, bottomRadius + grow, fillet, shape)) {
+            continue;
+        }
+        SetBrush(0.0f, 0.0f, 0.0f, 0.022f);
+        g_rt->FillGeometry(shape.Get(), g_brush.Get());
     }
 }
 
@@ -1049,9 +1143,10 @@ static void Render() {
     const float dpi = DpiScale();
     const int notchDevW = static_cast<int>(std::lround(g_currentW * dpi));
     const int notchDevH = static_cast<int>(std::lround(g_currentH * dpi));
-    const int padDev = static_cast<int>(std::lround(kShadowPad * dpi));
-    const int winW = notchDevW + padDev * 2;
-    const int winH = notchDevH + padDev * 2;
+    const int padXDev = static_cast<int>(std::lround(kPadX * dpi));
+    const int padBottomDev = static_cast<int>(std::lround(kPadBottom * dpi));
+    const int winW = notchDevW + padXDev * 2;
+    const int winH = notchDevH + padBottomDev;  // no top padding: flush top
     if (winW <= 0 || winH <= 0) return;
     if (!EnsureDeviceResources() || !EnsureDib(winW, winH)) return;
 
@@ -1070,51 +1165,56 @@ static void Render() {
     g_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     g_rt->SetTransform(D2D1::Matrix3x2F::Scale(dpi, dpi));
 
-    const FRect notch{kShadowPad, kShadowPad, g_currentW, g_currentH};
-    const float radius = std::min(kExpandedRadius, g_currentH / 2.0f);
-    DrawShadow(notch, radius);
-    SetBrush(0.0f, 0.0f, 0.0f, 1.0f);  // Nusa black #000000
-    FillRounded(notch, radius);
-    SetBrushWhite(0.09f);  // hairline edge so the notch reads on dark walls
-    StrokeRounded(FRect{notch.x + 0.5f, notch.y + 0.5f, notch.w - 1.0f,
-                        notch.h - 1.0f},
-                  radius, 1.0f);
+    // Notch body: x offset by the side padding, y = 0 flush with the top
+    // edge of the screen. The shape's top edge is drawn exactly at y = 0
+    // (the window itself starts at screen y = 0), so there is no gap.
+    const FRect notch{kPadX, 0.0f, g_currentW, g_currentH};
+    const float bottomRadius = CurrentBottomRadius();
+    const float fillet = CurrentFillet();
+    DrawShadow(notch, bottomRadius, fillet);
+    ComPtr<ID2D1PathGeometry> shape;
+    const bool haveShape =
+        CreateNotchGeometry(notch, bottomRadius, fillet, shape);
+    if (haveShape) {
+        SetBrush(0.0f, 0.0f, 0.0f, 1.0f);  // black #000000
+        g_rt->FillGeometry(shape.Get(), g_brush.Get());
+        SetBrushWhite(0.07f);  // hairline edge so the notch reads on dark walls
+        g_rt->DrawGeometry(shape.Get(), g_brush.Get(), 1.0f);
+    }
 
     // Content cross-fade + clip to the current notch shape while animating.
-    // Expanded layout is anchored top-center at its fixed 420x140 size, so
-    // it is revealed by the growing notch instead of being squashed.
-    const float fraction =
-        Clamp01((g_currentH - kCollapsedH) / (kExpandedH - kCollapsedH));
-    ComPtr<ID2D1RoundedRectangleGeometry> clip;
-    const bool haveClip = SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
-        D2D1::RoundedRect(notch.ToD2D(), radius, radius), &clip));
+    // Both layouts are anchored top-center at their fixed sizes, so the
+    // expanded content is revealed by the growing notch (morph from the
+    // pill) instead of being squashed.
+    const float fraction = ExpandFraction();
+    const D2D1_RECT_F shapeBounds = D2D1::RectF(
+        notch.x - fillet, 0.0f, notch.Right() + fillet, notch.Bottom());
     if (fraction > 0.02f) {
         const float alpha = Clamp01((fraction - 0.15f) / 0.85f);
-        if (haveClip) {
+        if (haveShape) {
             g_rt->PushLayer(D2D1::LayerParameters(
-                                notch.ToD2D(), clip.Get(),
+                                shapeBounds, shape.Get(),
                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                                 D2D1::Matrix3x2F::Identity(), alpha),
                             g_contentLayer.Get());
         }
-        PaintExpanded(kShadowPad + (g_currentW - kExpandedW) / 2.0f, kShadowPad,
-                      media, st);
-        if (haveClip) g_rt->PopLayer();
+        PaintExpanded(kPadX + (g_currentW - kExpandedW) / 2.0f, 0.0f, media,
+                      st);
+        if (haveShape) g_rt->PopLayer();
     }
     if (fraction < 0.98f) {
         const float alpha = Clamp01(1.0f - fraction / 0.45f);
         if (alpha > 0.0f) {
-            if (haveClip) {
+            if (haveShape) {
                 g_rt->PushLayer(D2D1::LayerParameters(
-                                    notch.ToD2D(), clip.Get(),
+                                    shapeBounds, shape.Get(),
                                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                                     D2D1::Matrix3x2F::Identity(), alpha),
                                 g_contentLayer.Get());
             }
-            PaintCollapsed(kShadowPad + (g_currentW - kCollapsedW) / 2.0f,
-                           kShadowPad + (g_currentH - kCollapsedH) / 2.0f, media,
-                           st);
-            if (haveClip) g_rt->PopLayer();
+            PaintCollapsed(kPadX + (g_currentW - kCollapsedW) / 2.0f, 0.0f,
+                           media, st);
+            if (haveShape) g_rt->PopLayer();
         }
     }
 
@@ -1139,9 +1239,11 @@ static void Render() {
 }
 
 // ---------------------------------------------------------------- window / animation
-// The window is larger than the notch by kShadowPad on every side (room for
-// the shadow); the visual notch stays centered at the top of the primary
-// monitor. WM_NCHITTEST makes the transparent padding click-through.
+// The window is wider than the notch by kPadX on each side (room for the
+// concave fillets + shadow) and taller by kPadBottom below. There is no
+// top padding: the window's top edge is the screen's top edge (y = 0), so
+// the notch sits flush like a real notch. WM_NCHITTEST makes everything
+// outside the notch shape click-through.
 static void ResizeWindow(float logicalW, float logicalH) {
     if (g_hwnd == nullptr) return;
     g_currentW = logicalW;
@@ -1149,12 +1251,12 @@ static void ResizeWindow(float logicalW, float logicalH) {
     const float dpi = DpiScale();
     const int notchW = static_cast<int>(std::lround(logicalW * dpi));
     const int notchH = static_cast<int>(std::lround(logicalH * dpi));
-    const int pad = static_cast<int>(std::lround(kShadowPad * dpi));
-    const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor, v1
-    int x = (screenW - notchW) / 2 - pad;
-    const int y = static_cast<int>(std::lround(6.0f * dpi)) - pad;
-    SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, notchW + pad * 2, notchH + pad * 2,
-                 SWP_NOACTIVATE);
+    const int padX = static_cast<int>(std::lround(kPadX * dpi));
+    const int padBottom = static_cast<int>(std::lround(kPadBottom * dpi));
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor
+    const int x = (screenW - notchW) / 2 - padX;
+    SetWindowPos(g_hwnd, HWND_TOPMOST, x, 0, notchW + padX * 2,
+                 notchH + padBottom, SWP_NOACTIVATE);
     Render();
 }
 
@@ -1215,22 +1317,44 @@ static void AnimationTick() {
     }
 }
 
-// Client device px -> notch-local logical px.
+// Client device px -> notch-local logical px. The notch body starts at
+// (kPadX, 0) in the window; the concave fillets live at lx in
+// [-fillet, 0) and (g_currentW, g_currentW + fillet] for ly < fillet.
 static void ClientToNotch(int x, int y, float& lx, float& ly) {
     const float dpi = DpiScale();
-    lx = static_cast<float>(x) / dpi - kShadowPad;
-    ly = static_cast<float>(y) / dpi - kShadowPad;
+    lx = static_cast<float>(x) / dpi - kPadX;
+    ly = static_cast<float>(y) / dpi;
 }
+// Exact match for the drawn shape: main body with rounded bottom corners,
+// plus the two concave fillet wedges at the top (the area inside the
+// fillet's transparent quarter-disc is outside the notch).
 static bool PointInNotch(float lx, float ly) {
-    if (lx < 0.0f || ly < 0.0f || lx > g_currentW || ly > g_currentH) {
-        return false;
+    if (ly < 0.0f || ly > g_currentH) return false;
+    const float fillet = CurrentFillet();
+    if (lx < 0.0f) {
+        if (lx < -fillet || ly > fillet) return false;
+        const float dx = lx + fillet;   // center (-fillet, fillet)
+        const float dy = ly - fillet;
+        return dx * dx + dy * dy >= fillet * fillet;
     }
-    const float r = std::min(kExpandedRadius, g_currentH / 2.0f);
-    const float cx = std::max(r, std::min(lx, g_currentW - r));
-    const float cy = std::max(r, std::min(ly, g_currentH - r));
-    const float dx = lx - cx;
-    const float dy = ly - cy;
-    return dx * dx + dy * dy <= r * r;
+    if (lx > g_currentW) {
+        if (lx > g_currentW + fillet || ly > fillet) return false;
+        const float dx = lx - (g_currentW + fillet);  // center (W+fillet, fillet)
+        const float dy = ly - fillet;
+        return dx * dx + dy * dy >= fillet * fillet;
+    }
+    const float br = CurrentBottomRadius();
+    if (ly > g_currentH - br) {
+        float cx = -1.0f;
+        if (lx < br) cx = br;
+        if (lx > g_currentW - br) cx = g_currentW - br;
+        if (cx >= 0.0f) {
+            const float dx = lx - cx;
+            const float dy = ly - (g_currentH - br);
+            return dx * dx + dy * dy <= br * br;
+        }
+    }
+    return true;
 }
 static int ButtonAt(float lx, float ly) {
     FRect prev, play, next;
@@ -1415,8 +1539,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
 
     g_hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kWindowClass, kAppName,
-        WS_POPUP, 0, 0, static_cast<int>(kCollapsedW + kShadowPad * 2.0f),
-        static_cast<int>(kCollapsedH + kShadowPad * 2.0f), nullptr, nullptr,
+        WS_POPUP, 0, 0, static_cast<int>(kCollapsedW + kPadX * 2.0f),
+        static_cast<int>(kCollapsedH + kPadBottom), nullptr, nullptr,
         hInstance, nullptr);
     if (!g_hwnd) {
         CoUninitialize();
