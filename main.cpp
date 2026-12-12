@@ -168,7 +168,7 @@ struct TextFormats {
     ComPtr<IDWriteTextFormat> headerTime;   // 13 semibold
     ComPtr<IDWriteTextFormat> title;        // 15 semibold
     ComPtr<IDWriteTextFormat> artist;       // 11.5 regular
-    ComPtr<IDWriteTextFormat> small;        // 10.5 regular
+    ComPtr<IDWriteTextFormat> caption;  // not 'small': windows.h rpcndr macro        // 10.5 regular
     ComPtr<IDWriteTextFormat> tinyLeft;     // 10 regular, left
     ComPtr<IDWriteTextFormat> tinyRight;    // 10 regular, right
     ComPtr<IDWriteTextFormat> collapsedTime;  // 13 semibold
@@ -578,7 +578,7 @@ static bool EnsureFactories() {
         CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.headerTime);
         CreateTextFormat(family, 15.0f, kSemi, kLeft, g_formats.title);
         CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.artist);
-        CreateTextFormat(family, 10.5f, kReg, kLeft, g_formats.small);
+        CreateTextFormat(family, 10.5f, kReg, kLeft, g_formats.caption);
         CreateTextFormat(family, 10.0f, kReg, kLeft, g_formats.tinyLeft);
         CreateTextFormat(family, 10.0f, kReg, kRight, g_formats.tinyRight);
         CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.collapsedTime);
@@ -977,7 +977,7 @@ static void PaintExpanded(float ox, float oy, const MediaState& media,
     }
     if (media.hasSession && !media.sourceApp.empty()) {
         SetBrushWhite(0.40f);
-        DrawTextLine(media.sourceApp, g_formats.small.Get(),
+        DrawTextLine(media.sourceApp, g_formats.caption.Get(),
                      FRect{textX, oy + 78.0f, textW, 16.0f});
     }
 
