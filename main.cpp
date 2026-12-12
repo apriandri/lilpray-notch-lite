@@ -1,10 +1,22 @@
-// Lilpray Notch Lite - native C++ (Win32 + GDI+ + C++/WinRT), no external libraries.
+// Lilpray Notch Lite v2 - native C++ (Win32 + Direct2D + DirectWrite + WIC
+// + C++/WinRT), no external libraries.
 // Design follows Nusa (https://rama2555.github.io/nusa/): black notch #000000,
 // 420x140 expanded (radius 32), 320x40 collapsed, Segoe UI Variable Text,
 // green ring #30C759, white progress bar. Only two features: clock + Now Playing.
+//
+// v2 rendering (replaces the coarse GDI+ v1): the window is WS_EX_LAYERED and
+// every frame is drawn with Direct2D into a 32bpp premultiplied DIB, then
+// presented with UpdateLayeredWindow (per-pixel alpha). Rounded corners,
+// text, icons and artwork are therefore anti-aliased against a transparent
+// background - no window region, no jagged edges, plus a soft layered shadow.
+// Text is DirectWrite (grayscale AA, correct for alpha surfaces; ClearType
+// is not). Artwork thumbnails are decoded with WIC on the UI thread from the
+// raw bytes the SMTC worker fetched.
+//
 // Build: cl.exe /nologo /EHsc /std:c++17 /O2 /MT /DUNICODE /D_UNICODE main.cpp
-//   /link /SUBSYSTEM:WINDOWS windowsapp.lib gdiplus.lib user32.lib gdi32.lib
-//   shell32.lib ole32.lib advapi32.lib
+//   /link /SUBSYSTEM:WINDOWS windowsapp.lib user32.lib gdi32.lib shell32.lib
+//   ole32.lib advapi32.lib   (d2d1/dwrite/windowscodecs via #pragma below, so
+//   the existing GitHub Actions workflow needs no change)
 // Requires Windows 10 17763+ to run (SMTC), Windows SDK 10.0.19041+ to build
 // (AppInfo::GetFromAppUserModelId). No installer, no account, no network.
 
@@ -23,7 +35,11 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <objidl.h>
-#include <gdiplus.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -45,12 +61,16 @@
 #include <vector>
 
 #pragma comment(lib, "windowsapp.lib")
-#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
+
+using Microsoft::WRL::ComPtr;
 
 namespace smtc = winrt::Windows::Media::Control;
 namespace streams = winrt::Windows::Storage::Streams;
@@ -61,15 +81,16 @@ constexpr wchar_t kAppName[] = L"LilprayNotchLite";
 constexpr wchar_t kRunKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-constexpr int kCollapsedW = 320;  // logical px, Nusa-style compact pill
-constexpr int kCollapsedH = 40;
-constexpr int kExpandedW = 420;   // Nusa Music mode
-constexpr int kExpandedH = 140;
-constexpr int kExpandedRadius = 32;  // Nusa corner radius
+constexpr float kCollapsedW = 320.0f;  // logical px, Nusa-style compact pill
+constexpr float kCollapsedH = 40.0f;
+constexpr float kExpandedW = 420.0f;   // Nusa Music mode
+constexpr float kExpandedH = 140.0f;
+constexpr float kExpandedRadius = 32.0f;  // Nusa corner radius
+constexpr float kShadowPad = 18.0f;  // transparent window padding for shadow
 constexpr int kAnimDurationMs = 300;  // spring-like, ~250-350 ms
 constexpr int kCollapseDelayMs = 1500;
 
-constexpr UINT kTimerUi = 1;        // clock / equalizer / progress repaint
+constexpr UINT kTimerUi = 1;        // equalizer/progress (16 ms) or clock (500 ms)
 constexpr UINT kTimerAnim = 2;      // expand/collapse interpolation
 constexpr UINT kTimerCollapse = 3;  // one-shot, mouse-leave delay
 
@@ -91,33 +112,76 @@ struct MediaState {
     double durationSec = 0.0;
     std::chrono::steady_clock::time_point updatedAt =
         std::chrono::steady_clock::now();
-    std::shared_ptr<Gdiplus::Bitmap> artwork;  // decoded thumbnail, may be null
+    // Raw encoded thumbnail (JPEG/PNG) fetched by the worker; decoded with
+    // WIC on the UI thread so no D2D resource is touched off-thread.
+    std::shared_ptr<const std::vector<uint8_t>> artworkBytes;
     std::wstring artworkKey;  // title + artist + album, for cache invalidation
 };
 
+struct FRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    float Right() const { return x + w; }
+    float Bottom() const { return y + h; }
+    float CenterX() const { return x + w / 2.0f; }
+    float CenterY() const { return y + h / 2.0f; }
+    bool Contains(float px, float py) const {
+        return px >= x && px <= Right() && py >= y && py <= Bottom();
+    }
+    D2D1_RECT_F ToD2D() const { return D2D1::RectF(x, y, Right(), Bottom()); }
+};
+
 static HWND g_hwnd = nullptr;
-static ULONG_PTR g_gdiplusToken = 0;
 static bool g_expanded = false;
 static bool g_hovering = false;
 static bool g_animating = false;
 static bool g_animTargetExpanded = false;
-static int g_currentW = kCollapsedW;  // logical size, updated on every resize
-static int g_currentH = kCollapsedH;
-static int g_animFromW = kCollapsedW;
-static int g_animFromH = kCollapsedH;
+static float g_currentW = kCollapsedW;  // logical notch size (float: smooth anim)
+static float g_currentH = kCollapsedH;
+static float g_animFromW = kCollapsedW;
+static float g_animFromH = kCollapsedH;
 static ULONGLONG g_animStartMs = 0;
 static ULONGLONG g_hoverSuppressUntilMs = 0;  // after click-collapse, ignore hover
-static int g_frame = 0;  // increments every UI tick, drives equalizer animation
+static int g_hoverButton = -1;  // 0=prev, 1=play/pause, 2=next, -1=none
+static int g_lastRenderedMinute = -1;
+static bool g_uiTimerFast = false;
 
 static std::mutex g_mediaMutex;
 static MediaState g_media;
 static std::atomic<bool> g_stopWorker{false};
 static std::thread g_workerThread;
 
-// Button hit rects in client (device) pixels, recomputed on every paint.
-static Gdiplus::RectF g_btnPrev;
-static Gdiplus::RectF g_btnPlay;
-static Gdiplus::RectF g_btnNext;
+// ---------------------------------------------------------------- D2D resources
+// Device-independent: factories + text formats. Device-dependent: DC render
+// target, brush, layers, artwork bitmap (recreated on D2DERR_RECREATE_TARGET).
+static ComPtr<ID2D1Factory> g_d2dFactory;
+static ComPtr<IDWriteFactory> g_dwriteFactory;
+static ComPtr<IWICImagingFactory> g_wicFactory;
+static ComPtr<ID2D1DCRenderTarget> g_rt;
+static ComPtr<ID2D1SolidColorBrush> g_brush;
+static ComPtr<ID2D1Layer> g_contentLayer;
+static ComPtr<ID2D1Layer> g_artworkLayer;
+static ComPtr<ID2D1Bitmap> g_artworkBitmap;
+static std::wstring g_artworkBitmapKey;  // key g_artworkBitmap was built from
+
+struct TextFormats {
+    ComPtr<IDWriteTextFormat> headerDate;   // 11.5 regular
+    ComPtr<IDWriteTextFormat> headerTime;   // 13 semibold
+    ComPtr<IDWriteTextFormat> title;        // 15 semibold
+    ComPtr<IDWriteTextFormat> artist;       // 11.5 regular
+    ComPtr<IDWriteTextFormat> small;        // 10.5 regular
+    ComPtr<IDWriteTextFormat> tinyLeft;     // 10 regular, left
+    ComPtr<IDWriteTextFormat> tinyRight;    // 10 regular, right
+    ComPtr<IDWriteTextFormat> collapsedTime;  // 13 semibold
+    ComPtr<IDWriteTextFormat> collapsedText;  // 11.5 regular
+};
+static TextFormats g_formats;
+
+// Offscreen DIB the DC render target binds to (premultiplied ARGB).
+static HDC g_memDc = nullptr;
+static HBITMAP g_dib = nullptr;
+static HBITMAP g_dibOld = nullptr;
+static int g_dibW = 0;
+static int g_dibH = 0;
 
 // ---------------------------------------------------------------- helpers
 static float DpiScale() {
@@ -125,19 +189,10 @@ static float DpiScale() {
     const UINT dpi = GetDpiForWindow(g_hwnd);
     return dpi != 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
 }
-static float ScaleF(float v) { return v * DpiScale(); }
-static int ScaleI(int v) {
-    return static_cast<int>(std::lround(static_cast<double>(v) * DpiScale()));
-}
 
 static std::wstring FormatClockHHMM(const SYSTEMTIME& st) {
     wchar_t buf[16];
     swprintf_s(buf, L"%02d:%02d", st.wHour, st.wMinute);
-    return buf;
-}
-static std::wstring FormatClockHHMMSS(const SYSTEMTIME& st) {
-    wchar_t buf[16];
-    swprintf_s(buf, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
     return buf;
 }
 
@@ -180,47 +235,6 @@ static bool Contains(const std::wstring& hay, const wchar_t* needle) {
     return hay.find(needle) != std::wstring::npos;
 }
 
-// GDI+ has no FillRoundedRectangle; build the path from arcs and lines.
-static void AddRoundedRectPath(Gdiplus::GraphicsPath& path,
-                               const Gdiplus::RectF& rc, float radius) {
-    const float r = std::max(0.0f, std::min(radius, std::min(rc.Width, rc.Height) / 2.0f));
-    path.Reset();
-    if (r <= 0.0f) {
-        path.AddRectangle(rc);
-        return;
-    }
-    path.AddArc(rc.X, rc.Y, r * 2.0f, r * 2.0f, 180.0f, 90.0f);
-    path.AddArc(rc.GetRight() - r * 2.0f, rc.Y, r * 2.0f, r * 2.0f, 270.0f, 90.0f);
-    path.AddArc(rc.GetRight() - r * 2.0f, rc.GetBottom() - r * 2.0f, r * 2.0f,
-                r * 2.0f, 0.0f, 90.0f);
-    path.AddArc(rc.X, rc.GetBottom() - r * 2.0f, r * 2.0f, r * 2.0f, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-static void FillRoundedRect(Gdiplus::Graphics& g, const Gdiplus::RectF& rc,
-                            float radius, Gdiplus::Brush& brush) {
-    Gdiplus::GraphicsPath path;
-    AddRoundedRectPath(path, rc, radius);
-    g.FillPath(&brush, &path);
-}
-
-// "Segoe UI Variable Text" first (Nusa font stack), "Segoe UI" as fallback.
-static std::unique_ptr<Gdiplus::Font> MakeFont(float sizePx, bool bold) {
-    const int style = bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular;
-    auto font = std::make_unique<Gdiplus::Font>(L"Segoe UI Variable Text", sizePx,
-                                                style, Gdiplus::UnitPixel);
-    if (font->GetLastStatus() != Gdiplus::Ok) {
-        font = std::make_unique<Gdiplus::Font>(L"Segoe UI", sizePx, style,
-                                               Gdiplus::UnitPixel);
-    }
-    return font;
-}
-static float MeasureTextWidth(Gdiplus::Graphics& g, Gdiplus::Font* font,
-                              const std::wstring& text) {
-    Gdiplus::RectF bounds;
-    g.MeasureString(text.c_str(), -1, font, Gdiplus::PointF(0.0f, 0.0f), &bounds);
-    return bounds.Width;
-}
-
 // Spring-like ease-out-back, approximating cubic-bezier(.34,1.32,.5,1).
 static double EaseOutBack(double t) {
     const double c1 = 1.70158;
@@ -228,6 +242,7 @@ static double EaseOutBack(double t) {
     const double u = t - 1.0;
     return 1.0 + c3 * u * u * u + c1 * u * u;
 }
+static float Clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
 
 // ---------------------------------------------------------------- SMTC
 // All WinRT calls run on the worker thread only. The UI thread never calls
@@ -269,7 +284,8 @@ static std::wstring FriendlyAppName(const winrt::hstring& aumid) {
     return id;
 }
 
-static std::shared_ptr<Gdiplus::Bitmap> DecodeArtwork(
+// Fetch the raw encoded thumbnail bytes; decoding happens on the UI thread.
+static std::shared_ptr<const std::vector<uint8_t>> FetchArtworkBytes(
     const smtc::GlobalSystemMediaTransportControlsSessionMediaProperties& props) {
     try {
         auto thumbRef = props.Thumbnail();
@@ -281,43 +297,10 @@ static std::shared_ptr<Gdiplus::Bitmap> DecodeArtwork(
         streams::DataReader reader(stream);
         reader.LoadAsync(static_cast<uint32_t>(size)).get();
         if (reader.UnconsumedBufferLength() < size) return nullptr;
-        std::vector<uint8_t> bytes(static_cast<size_t>(size));
-        reader.ReadBytes(winrt::array_view<uint8_t>(bytes));
-
-        HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
-        if (!hGlobal) return nullptr;
-        void* locked = GlobalLock(hGlobal);
-        if (!locked) {
-            GlobalFree(hGlobal);
-            return nullptr;
-        }
-        memcpy(locked, bytes.data(), bytes.size());
-        GlobalUnlock(hGlobal);
-        IStream* comStream = nullptr;
-        if (FAILED(CreateStreamOnHGlobal(hGlobal, TRUE, &comStream)) || !comStream) {
-            GlobalFree(hGlobal);
-            return nullptr;
-        }
-        std::unique_ptr<Gdiplus::Image> image(
-            Gdiplus::Image::FromStream(comStream, FALSE));
-        if (!image || image->GetLastStatus() != Gdiplus::Ok) {
-            comStream->Release();
-            return nullptr;
-        }
-        const UINT w = image->GetWidth();
-        const UINT h = image->GetHeight();
-        if (w == 0 || h == 0) {
-            comStream->Release();
-            return nullptr;
-        }
-        auto bitmap = std::make_shared<Gdiplus::Bitmap>(
-            w, h, PixelFormat32bppARGB);
-        {
-            Gdiplus::Graphics g(bitmap.get());
-            g.DrawImage(image.get(), 0, 0, static_cast<INT>(w), static_cast<INT>(h));
-        }
-        comStream->Release();
-        return bitmap;
+        auto bytes = std::make_shared<std::vector<uint8_t>>(
+            static_cast<size_t>(size));
+        reader.ReadBytes(winrt::array_view<uint8_t>(*bytes));
+        return bytes;
     } catch (...) {
         return nullptr;  // artwork is best-effort; the placeholder is drawn instead
     }
@@ -331,9 +314,10 @@ static void PublishMedia(const MediaState& next) {
     if (g_hwnd != nullptr) PostMessageW(g_hwnd, kMediaUpdatedMsg, 0, 0);
 }
 
-static void PollMediaOnce(smtc::GlobalSystemMediaTransportControlsSessionManager& manager,
-                          std::wstring& lastArtworkKey,
-                          std::shared_ptr<Gdiplus::Bitmap>& lastArtwork) {
+static void PollMediaOnce(
+    smtc::GlobalSystemMediaTransportControlsSessionManager& manager,
+    std::wstring& lastArtworkKey,
+    std::shared_ptr<const std::vector<uint8_t>>& lastArtworkBytes) {
     MediaState next;
     next.updatedAt = std::chrono::steady_clock::now();
     try {
@@ -347,14 +331,14 @@ static void PollMediaOnce(smtc::GlobalSystemMediaTransportControlsSessionManager
         auto session = manager.GetCurrentSession();
         if (!session) {
             lastArtworkKey.clear();
-            lastArtwork.reset();
+            lastArtworkBytes.reset();
             PublishMedia(next);
             return;
         }
         auto props = session.TryGetMediaPropertiesAsync().get();
         if (!props) {
             lastArtworkKey.clear();
-            lastArtwork.reset();
+            lastArtworkBytes.reset();
             PublishMedia(next);
             return;
         }
@@ -387,18 +371,18 @@ static void PollMediaOnce(smtc::GlobalSystemMediaTransportControlsSessionManager
         next.artworkKey = next.title + L"\n" + next.artist + L"\n" + next.album;
         if (next.artworkKey != lastArtworkKey) {
             lastArtworkKey = next.artworkKey;
-            lastArtwork = DecodeArtwork(props);
+            lastArtworkBytes = FetchArtworkBytes(props);
         }
-        next.artwork = lastArtwork;
+        next.artworkBytes = lastArtworkBytes;
         PublishMedia(next);
     } catch (const winrt::hresult_error&) {
         // Transient SMTC failure: report an empty state, retry next poll.
         lastArtworkKey.clear();
-        lastArtwork.reset();
+        lastArtworkBytes.reset();
         PublishMedia(MediaState{});
     } catch (...) {
         lastArtworkKey.clear();
-        lastArtwork.reset();
+        lastArtworkBytes.reset();
         PublishMedia(MediaState{});
     }
 }
@@ -411,9 +395,9 @@ static void MediaWorkerMain() {
     }
     smtc::GlobalSystemMediaTransportControlsSessionManager manager{nullptr};
     std::wstring lastArtworkKey;
-    std::shared_ptr<Gdiplus::Bitmap> lastArtwork;
+    std::shared_ptr<const std::vector<uint8_t>> lastArtworkBytes;
     while (!g_stopWorker.load()) {
-        PollMediaOnce(manager, lastArtworkKey, lastArtwork);
+        PollMediaOnce(manager, lastArtworkKey, lastArtworkBytes);
         for (int i = 0; i < 10 && !g_stopWorker.load(); ++i) Sleep(100);
     }
 }
@@ -536,22 +520,653 @@ static void ShowTrayMenu() {
     }
 }
 
-// ---------------------------------------------------------------- layout / animation
-static void ResizeWindow(int logicalW, int logicalH) {
+// ---------------------------------------------------------------- D2D setup
+static bool CreateTextFormat(const wchar_t* family, float size,
+                             DWRITE_FONT_WEIGHT weight,
+                             DWRITE_TEXT_ALIGNMENT alignment,
+                             ComPtr<IDWriteTextFormat>& out) {
+    if (FAILED(g_dwriteFactory->CreateTextFormat(
+            family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &out))) {
+        return false;
+    }
+    out->SetTextAlignment(alignment);
+    out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    return true;
+}
+
+static bool EnsureFactories() {
+    if (!g_d2dFactory) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                     g_d2dFactory.GetAddressOf()))) {
+            return false;
+        }
+    }
+    if (!g_dwriteFactory) {
+        if (FAILED(DWriteCreateFactory(
+                DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(g_dwriteFactory.GetAddressOf())))) {
+            return false;
+        }
+    }
+    if (!g_wicFactory) {
+        // Best effort: without WIC the artwork placeholder is drawn instead.
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&g_wicFactory));
+    }
+    if (!g_formats.title) {
+        // "Segoe UI Variable Text" first (Nusa font stack), "Segoe UI" fallback.
+        // DirectWrite does not error on a missing family, so check explicitly.
+        const wchar_t* family = L"Segoe UI";
+        ComPtr<IDWriteFontCollection> collection;
+        if (SUCCEEDED(g_dwriteFactory->GetSystemFontCollection(&collection, FALSE)) &&
+            collection) {
+            UINT32 index = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Text",
+                                                     &index, &exists)) &&
+                exists) {
+                family = L"Segoe UI Variable Text";
+            }
+        }
+        const DWRITE_FONT_WEIGHT kSemi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+        const DWRITE_FONT_WEIGHT kReg = DWRITE_FONT_WEIGHT_NORMAL;
+        const DWRITE_TEXT_ALIGNMENT kLeft = DWRITE_TEXT_ALIGNMENT_LEADING;
+        const DWRITE_TEXT_ALIGNMENT kRight = DWRITE_TEXT_ALIGNMENT_TRAILING;
+        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.headerDate);
+        CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.headerTime);
+        CreateTextFormat(family, 15.0f, kSemi, kLeft, g_formats.title);
+        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.artist);
+        CreateTextFormat(family, 10.5f, kReg, kLeft, g_formats.small);
+        CreateTextFormat(family, 10.0f, kReg, kLeft, g_formats.tinyLeft);
+        CreateTextFormat(family, 10.0f, kReg, kRight, g_formats.tinyRight);
+        CreateTextFormat(family, 13.0f, kSemi, kLeft, g_formats.collapsedTime);
+        CreateTextFormat(family, 11.5f, kReg, kLeft, g_formats.collapsedText);
+    }
+    return g_d2dFactory && g_dwriteFactory && g_formats.title;
+}
+
+static void DiscardDeviceResources() {
+    g_artworkBitmap.Reset();
+    g_artworkBitmapKey.clear();
+    g_artworkLayer.Reset();
+    g_contentLayer.Reset();
+    g_brush.Reset();
+    g_rt.Reset();
+}
+
+static bool EnsureDeviceResources() {
+    if (!EnsureFactories()) return false;
+    if (!g_rt) {
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_NONE,
+            D2D1_FEATURE_LEVEL_DEFAULT);
+        if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_rt))) {
+            return false;
+        }
+        // Grayscale AA: ClearType assumes an opaque background and would
+        // fringe against the transparent layered surface.
+        g_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        g_rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    if (!g_brush &&
+        FAILED(g_rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_brush))) {
+        return false;
+    }
+    if (!g_contentLayer && FAILED(g_rt->CreateLayer(nullptr, &g_contentLayer))) {
+        return false;
+    }
+    if (!g_artworkLayer && FAILED(g_rt->CreateLayer(nullptr, &g_artworkLayer))) {
+        return false;
+    }
+    return true;
+}
+
+// Grow-only DIB: allocated once at the largest size seen (expanded + shadow
+// at the current DPI), reused every frame; UpdateLayeredWindow presents only
+// the current window rectangle from its top-left corner.
+static bool EnsureDib(int w, int h) {
+    if (g_dib && g_dibW >= w && g_dibH >= h) return true;
+    if (!g_memDc) {
+        g_memDc = CreateCompatibleDC(nullptr);
+        if (!g_memDc) return false;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits,
+                                   nullptr, 0);
+    if (!dib) return false;
+    HBITMAP old = static_cast<HBITMAP>(SelectObject(g_memDc, dib));
+    if (g_dib) {
+        DeleteObject(g_dib);
+    } else {
+        g_dibOld = old;  // stock bitmap, restored at shutdown
+    }
+    g_dib = dib;
+    g_dibW = w;
+    g_dibH = h;
+    return true;
+}
+
+static void ReleaseDib() {
+    if (g_memDc) {
+        if (g_dibOld) SelectObject(g_memDc, g_dibOld);
+        if (g_dib) DeleteObject(g_dib);
+        DeleteDC(g_memDc);
+    }
+    g_memDc = nullptr;
+    g_dib = nullptr;
+    g_dibOld = nullptr;
+    g_dibW = 0;
+    g_dibH = 0;
+}
+
+// ---------------------------------------------------------------- draw helpers
+// All drawing is in logical px; Render() sets a DPI scale transform, and
+// every layout function receives the notch origin (ox, oy) which already
+// includes the shadow padding.
+static void SetBrush(float r, float g, float b, float a) {
+    g_brush->SetColor(D2D1::ColorF(r, g, b, a));
+}
+static void SetBrushWhite(float a) { SetBrush(1.0f, 1.0f, 1.0f, a); }
+
+static void FillRounded(const FRect& rc, float radius) {
+    const float r = std::max(0.0f, std::min(radius, std::min(rc.w, rc.h) / 2.0f));
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc.ToD2D(), r, r);
+    g_rt->FillRoundedRectangle(&rr, g_brush.Get());
+}
+static void StrokeRounded(const FRect& rc, float radius, float width) {
+    const float r = std::max(0.0f, std::min(radius, std::min(rc.w, rc.h) / 2.0f));
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc.ToD2D(), r, r);
+    g_rt->DrawRoundedRectangle(&rr, g_brush.Get(), width);
+}
+static void FillTriangle(float x1, float y1, float x2, float y2, float x3,
+                         float y3) {
+    ComPtr<ID2D1PathGeometry> geometry;
+    if (FAILED(g_d2dFactory->CreatePathGeometry(&geometry))) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geometry->Open(&sink))) return;
+    sink->BeginFigure(D2D1::Point2F(x1, y1), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(x2, y2));
+    sink->AddLine(D2D1::Point2F(x3, y3));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) return;
+    g_rt->FillGeometry(geometry.Get(), g_brush.Get());
+}
+
+// Draw one line of text in rc (vertically centered by the format), with
+// character ellipsis when it overflows. Brush color is set by the caller.
+static void DrawTextLine(const std::wstring& text, IDWriteTextFormat* format,
+                         const FRect& rc) {
+    if (!format || text.empty() || rc.w <= 0.0f) return;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(g_dwriteFactory->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), format, rc.w, rc.h,
+            &layout))) {
+        return;
+    }
+    ComPtr<IDWriteInlineObject> ellipsis;
+    if (SUCCEEDED(g_dwriteFactory->CreateEllipsisTrimmingSign(format, &ellipsis))) {
+        DWRITE_TRIMMING trimming{};
+        trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+        layout->SetTrimming(&trimming, ellipsis.Get());
+    }
+    g_rt->DrawTextLayout(D2D1::Point2F(rc.x, rc.y), layout.Get(), g_brush.Get(),
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+static float MeasureText(const std::wstring& text, IDWriteTextFormat* format) {
+    if (!format || text.empty()) return 0.0f;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(g_dwriteFactory->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), format, 10000.0f,
+            100.0f, &layout))) {
+        return 0.0f;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) return 0.0f;
+    return metrics.widthIncludingTrailingWhitespace;
+}
+
+// Decode the cached thumbnail bytes into a D2D bitmap (UI thread only).
+// Rebuilt only when the track key changes or after device loss (which clears
+// g_artworkBitmapKey). A failed decode keeps the placeholder and is not
+// retried until the key changes.
+static void EnsureArtworkBitmap(const MediaState& media) {
+    if (media.artworkKey == g_artworkBitmapKey) return;
+    g_artworkBitmapKey = media.artworkKey;
+    g_artworkBitmap.Reset();
+    if (!media.artworkBytes || media.artworkBytes->empty() || !g_wicFactory ||
+        !g_rt) {
+        return;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(g_wicFactory->CreateStream(&stream))) return;
+    if (FAILED(stream->InitializeFromMemory(
+            const_cast<BYTE*>(media.artworkBytes->data()),
+            static_cast<DWORD>(media.artworkBytes->size())))) {
+        return;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(g_wicFactory->CreateDecoderFromStream(
+            stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
+        return;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return;
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(g_wicFactory->CreateFormatConverter(&converter))) return;
+    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeMedianCut))) {
+        return;
+    }
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    g_rt->CreateBitmapFromWicBitmap(converter.Get(), &props, &g_artworkBitmap);
+}
+
+// ---------------------------------------------------------------- layout
+// Button hit rects in notch-local logical px (expanded layout). Drawing and
+// hit-testing both use this, so they can never drift apart.
+static void GetButtonRects(FRect& prev, FRect& play, FRect& next) {
+    const float cy = 124.0f;
+    const float cx = kExpandedW / 2.0f;
+    const float spacing = 48.0f;
+    const float bw = 40.0f;
+    const float bh = 28.0f;
+    prev = FRect{cx - spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh};
+    play = FRect{cx - bw / 2.0f, cy - bh / 2.0f, bw, bh};
+    next = FRect{cx + spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh};
+}
+
+static MediaState SnapshotMedia() {
+    std::lock_guard<std::mutex> lock(g_mediaMutex);
+    return g_media;
+}
+static double DisplayPosition(const MediaState& media) {
+    double pos = media.positionSec;
+    if (media.isPlaying && media.durationSec > 0.0) {
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          media.updatedAt)
+                .count();
+        pos += elapsed;
+        if (pos > media.durationSec) pos = media.durationSec;
+    }
+    return pos;
+}
+
+// ---------------------------------------------------------------- drawing
+static void DrawEqualizer(float x, float y, float maxH, bool playing) {
+    SetBrushWhite(playing ? 1.0f : 0.45f);
+    const float barW = 2.5f;
+    const float gap = 2.5f;
+    const double tSec = static_cast<double>(GetTickCount64()) / 1000.0;
+    for (int i = 0; i < 5; ++i) {
+        float h = maxH * 0.30f;
+        if (playing) {
+            const double phase = tSec * 4.5 + i * 1.3;
+            h = maxH * static_cast<float>(0.35 + 0.65 * (0.5 + 0.5 * std::sin(phase)));
+        }
+        FillRounded(FRect{x + i * (barW + gap), y + maxH - h, barW, h}, barW / 2.0f);
+    }
+}
+
+static void DrawRing(float cx, float cy, bool playing) {
+    if (playing) {
+        SetBrush(0x30 / 255.0f, 0xC7 / 255.0f, 0x59 / 255.0f, 1.0f);  // #30C759
+    } else {
+        SetBrushWhite(0.35f);
+    }
+    const D2D1_ELLIPSE ring = D2D1::Ellipse(D2D1::Point2F(cx, cy), 9.0f, 9.0f);
+    g_rt->DrawEllipse(&ring, g_brush.Get(), 2.5f);
+    const D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 2.5f);
+    g_rt->FillEllipse(&dot, g_brush.Get());
+}
+
+static void DrawPrevIcon(float cx, float cy, float size) {
+    SetBrushWhite(1.0f);
+    const float half = size / 2.0f;
+    FillRounded(FRect{cx - half, cy - half, 2.5f, size}, 1.0f);
+    FillTriangle(cx + half, cy - half, cx + half, cy + half, cx - half + 4.5f, cy);
+}
+static void DrawNextIcon(float cx, float cy, float size) {
+    SetBrushWhite(1.0f);
+    const float half = size / 2.0f;
+    FillRounded(FRect{cx + half - 2.5f, cy - half, 2.5f, size}, 1.0f);
+    FillTriangle(cx - half, cy - half, cx - half, cy + half, cx + half - 4.5f, cy);
+}
+static void DrawPlayPauseIcon(float cx, float cy, float size, bool isPlaying) {
+    SetBrushWhite(1.0f);
+    const float half = size / 2.0f;
+    if (isPlaying) {
+        FillRounded(FRect{cx - 6.5f, cy - half, 4.0f, size}, 1.5f);
+        FillRounded(FRect{cx + 2.5f, cy - half, 4.0f, size}, 1.5f);
+    } else {
+        FillTriangle(cx - half + 2.5f, cy - half, cx - half + 2.5f, cy + half,
+                     cx + half, cy);
+    }
+}
+
+// ox,oy = notch origin (includes shadow pad). Layout is the fixed 320x40
+// collapsed design; during animation it is centered in the current size.
+static void PaintCollapsed(float ox, float oy, const MediaState& media,
+                           const SYSTEMTIME& st) {
+    const std::wstring time = FormatClockHHMM(st);
+    const float timeX = ox + 16.0f;
+    SetBrushWhite(1.0f);
+    DrawTextLine(time, g_formats.collapsedTime.Get(),
+                 FRect{timeX, oy, 70.0f, kCollapsedH});
+    const float timeW = MeasureText(time, g_formats.collapsedTime.Get());
+    const float sepX = timeX + timeW + 10.0f;
+    // Small separator dot between clock and track.
+    SetBrushWhite(0.35f);
+    const D2D1_ELLIPSE dot =
+        D2D1::Ellipse(D2D1::Point2F(sepX - 5.0f, oy + kCollapsedH / 2.0f),
+                      1.5f, 1.5f);
+    g_rt->FillEllipse(&dot, g_brush.Get());
+
+    const float eqW = media.isPlaying ? 34.0f : 14.0f;
+    const float textW = std::max(0.0f, ox + kCollapsedW - sepX - eqW);
+    if (media.hasSession && !media.title.empty()) {
+        std::wstring text = media.title;
+        if (!media.artist.empty()) text += L"  \u2022  " + media.artist;
+        SetBrushWhite(0.92f);
+        DrawTextLine(text, g_formats.collapsedText.Get(),
+                     FRect{sepX, oy, textW, kCollapsedH});
+    } else {
+        SetBrushWhite(0.5f);
+        DrawTextLine(L"Tidak ada media diputar", g_formats.collapsedText.Get(),
+                     FRect{sepX, oy, textW, kCollapsedH});
+    }
+    if (media.isPlaying) {
+        DrawEqualizer(ox + kCollapsedW - 28.0f, oy + 13.0f, 14.0f, true);
+    }
+}
+
+// Fixed 420x140 expanded design (Nusa), drawn at origin ox,oy and clipped to
+// the current notch shape by the caller during animation.
+static void PaintExpanded(float ox, float oy, const MediaState& media,
+                          const SYSTEMTIME& st) {
+    // Header: ring (left), date + bold time (center), equalizer (right).
+    DrawRing(ox + 27.0f, oy + 20.0f, media.isPlaying);
+    const std::wstring date = FormatDateShort(st);
+    const std::wstring time = FormatClockHHMM(st);
+    const float dateW = MeasureText(date, g_formats.headerDate.Get());
+    const float timeW = MeasureText(time, g_formats.headerTime.Get());
+    const float headerW = dateW + 8.0f + timeW;
+    float hx = ox + (kExpandedW - headerW) / 2.0f;
+    SetBrushWhite(0.55f);
+    DrawTextLine(date, g_formats.headerDate.Get(), FRect{hx, oy + 8.0f, dateW + 2.0f, 24.0f});
+    hx += dateW + 8.0f;
+    SetBrushWhite(1.0f);
+    DrawTextLine(time, g_formats.headerTime.Get(), FRect{hx, oy + 8.0f, timeW + 2.0f, 24.0f});
+    DrawEqualizer(ox + kExpandedW - 38.0f, oy + 13.0f, 14.0f, media.isPlaying);
+
+    // Artwork 62x62, rounded ~8px, cover-cropped, left below the header.
+    const FRect art{ox + 16.0f, oy + 36.0f, 62.0f, 62.0f};
+    if (g_artworkBitmap) {
+        ComPtr<ID2D1RoundedRectangleGeometry> clip;
+        if (SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
+                D2D1::RoundedRect(art.ToD2D(), 8.0f, 8.0f), &clip))) {
+            g_rt->PushLayer(
+                D2D1::LayerParameters(art.ToD2D(), clip.Get()),
+                g_artworkLayer.Get());
+            const D2D1_SIZE_U px = g_artworkBitmap->GetPixelSize();
+            const float srcW = static_cast<float>(px.width);
+            const float srcH = static_cast<float>(px.height);
+            float cropW = srcW, cropH = srcH, cropX = 0.0f, cropY = 0.0f;
+            if (srcW > 0.0f && srcH > 0.0f) {
+                const float side = std::min(srcW, srcH);
+                cropW = cropH = side;
+                cropX = (srcW - side) / 2.0f;
+                cropY = (srcH - side) / 2.0f;
+            }
+            const D2D1_RECT_F src = D2D1::RectF(cropX, cropY, cropX + cropW,
+                                                cropY + cropH);
+            g_rt->DrawBitmap(g_artworkBitmap.Get(), art.ToD2D(), 1.0f,
+                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+            g_rt->PopLayer();
+        }
+    } else {
+        SetBrush(38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 1.0f);
+        FillRounded(art, 8.0f);
+        // Music-note hint: stem + head, dim white.
+        SetBrushWhite(0.35f);
+        FillRounded(FRect{art.CenterX() + 5.0f, art.CenterY() - 13.0f, 2.5f, 20.0f}, 1.0f);
+        const D2D1_ELLIPSE head = D2D1::Ellipse(
+            D2D1::Point2F(art.CenterX() + 1.0f, art.CenterY() + 8.0f), 6.5f, 5.0f);
+        g_rt->FillEllipse(&head, g_brush.Get());
+    }
+
+    // Title / artist+album / source app, right of the artwork.
+    const float textX = ox + 90.0f;
+    const float textW = kExpandedW - 90.0f - 16.0f;
+    const std::wstring title =
+        media.hasSession && !media.title.empty() ? media.title
+                                                 : L"Tidak ada media diputar";
+    SetBrushWhite(1.0f);
+    DrawTextLine(title, g_formats.title.Get(),
+                 FRect{textX, oy + 38.0f, textW, 22.0f});
+    std::wstring sub;
+    if (media.hasSession) {
+        sub = media.artist;
+        if (!media.album.empty()) {
+            if (!sub.empty()) sub += L"  \u2022  ";
+            sub += media.album;
+        }
+        if (sub.empty()) sub = L"Artis tidak diketahui";
+    }
+    if (!sub.empty()) {
+        SetBrushWhite(0.55f);
+        DrawTextLine(sub, g_formats.artist.Get(),
+                     FRect{textX, oy + 60.0f, textW, 18.0f});
+    }
+    if (media.hasSession && !media.sourceApp.empty()) {
+        SetBrushWhite(0.40f);
+        DrawTextLine(media.sourceApp, g_formats.small.Get(),
+                     FRect{textX, oy + 78.0f, textW, 16.0f});
+    }
+
+    // Progress bar (4px, white fill on rgba .22 track).
+    const double pos = DisplayPosition(media);
+    const double dur = media.durationSec;
+    const FRect bar{ox + 16.0f, oy + 106.0f, kExpandedW - 32.0f, 4.0f};
+    SetBrushWhite(0.22f);
+    FillRounded(bar, 2.0f);
+    if (dur > 0.0) {
+        const double frac = std::max(0.0, std::min(1.0, pos / dur));
+        if (frac > 0.0) {
+            const float fillW =
+                std::max(bar.h, static_cast<float>(bar.w * frac));
+            SetBrushWhite(1.0f);
+            FillRounded(FRect{bar.x, bar.y, fillW, bar.h}, 2.0f);
+        }
+    }
+
+    // Bottom row: elapsed (left), controls (center), remaining (right).
+    // Dots pagination is intentionally omitted: one panel only, and the
+    // bottom row is already used by the controls.
+    const std::wstring elapsed = dur > 0.0 ? FormatDuration(pos, false) : L"00:00";
+    const std::wstring remaining =
+        dur > 0.0 ? FormatDuration(dur - pos, true) : L"-00:00";
+    SetBrushWhite(0.55f);
+    DrawTextLine(elapsed, g_formats.tinyLeft.Get(),
+                 FRect{ox + 16.0f, oy + 112.0f, 60.0f, 24.0f});
+    DrawTextLine(remaining, g_formats.tinyRight.Get(),
+                 FRect{ox + kExpandedW - 76.0f, oy + 112.0f, 60.0f, 24.0f});
+
+    FRect prev, play, next;
+    GetButtonRects(prev, play, next);
+    const FRect buttons[3] = {prev, play, next};
+    for (int i = 0; i < 3; ++i) {
+        if (g_hoverButton == i && !g_animating) {
+            SetBrushWhite(0.10f);
+            const D2D1_ELLIPSE hl = D2D1::Ellipse(
+                D2D1::Point2F(ox + buttons[i].CenterX(),
+                               oy + buttons[i].CenterY()),
+                17.0f, 17.0f);
+            g_rt->FillEllipse(&hl, g_brush.Get());
+        }
+    }
+    const float iconSize = 18.0f;
+    DrawPrevIcon(ox + prev.CenterX(), oy + prev.CenterY(), iconSize);
+    DrawPlayPauseIcon(ox + play.CenterX(), oy + play.CenterY(), iconSize,
+                      media.isPlaying);
+    DrawNextIcon(ox + next.CenterX(), oy + next.CenterY(), iconSize);
+}
+
+// Soft shadow: stacked translucent rounded rects, larger and fainter the
+// further out, offset slightly downward. Cheap, no D2D effects needed.
+static void DrawShadow(const FRect& notch, float radius) {
+    for (int i = 14; i >= 1; --i) {
+        // Largest layer reaches ~16px past the notch: inside the 18px pad,
+        // so the shadow fades out before the window edge instead of clipping.
+        const float grow = static_cast<float>(i) * 1.05f;
+        const FRect rc{notch.x - grow, notch.y - grow * 0.55f + i * 0.25f,
+                       notch.w + grow * 2.0f, notch.h + grow * 1.40f};
+        SetBrush(0.0f, 0.0f, 0.0f, 0.020f);
+        FillRounded(rc, radius + grow);
+    }
+}
+
+// Render one frame and present it with UpdateLayeredWindow.
+static void Render() {
+    if (g_hwnd == nullptr) return;
+    const float dpi = DpiScale();
+    const int notchDevW = static_cast<int>(std::lround(g_currentW * dpi));
+    const int notchDevH = static_cast<int>(std::lround(g_currentH * dpi));
+    const int padDev = static_cast<int>(std::lround(kShadowPad * dpi));
+    const int winW = notchDevW + padDev * 2;
+    const int winH = notchDevH + padDev * 2;
+    if (winW <= 0 || winH <= 0) return;
+    if (!EnsureDeviceResources() || !EnsureDib(winW, winH)) return;
+
+    const MediaState media = SnapshotMedia();
+    EnsureArtworkBitmap(media);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    g_lastRenderedMinute = st.wMinute;
+
+    RECT bindRect{0, 0, winW, winH};
+    if (FAILED(g_rt->BindDC(g_memDc, &bindRect))) {
+        DiscardDeviceResources();
+        return;
+    }
+    g_rt->BeginDraw();
+    g_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    g_rt->SetTransform(D2D1::Matrix3x2F::Scale(dpi, dpi));
+
+    const FRect notch{kShadowPad, kShadowPad, g_currentW, g_currentH};
+    const float radius = std::min(kExpandedRadius, g_currentH / 2.0f);
+    DrawShadow(notch, radius);
+    SetBrush(0.0f, 0.0f, 0.0f, 1.0f);  // Nusa black #000000
+    FillRounded(notch, radius);
+    SetBrushWhite(0.09f);  // hairline edge so the notch reads on dark walls
+    StrokeRounded(FRect{notch.x + 0.5f, notch.y + 0.5f, notch.w - 1.0f,
+                        notch.h - 1.0f},
+                  radius, 1.0f);
+
+    // Content cross-fade + clip to the current notch shape while animating.
+    // Expanded layout is anchored top-center at its fixed 420x140 size, so
+    // it is revealed by the growing notch instead of being squashed.
+    const float fraction =
+        Clamp01((g_currentH - kCollapsedH) / (kExpandedH - kCollapsedH));
+    ComPtr<ID2D1RoundedRectangleGeometry> clip;
+    const bool haveClip = SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(
+        D2D1::RoundedRect(notch.ToD2D(), radius, radius), &clip));
+    if (fraction > 0.02f) {
+        const float alpha = Clamp01((fraction - 0.15f) / 0.85f);
+        if (haveClip) {
+            g_rt->PushLayer(D2D1::LayerParameters(
+                                notch.ToD2D(), clip.Get(),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                D2D1::Matrix3x2F::Identity(), alpha),
+                            g_contentLayer.Get());
+        }
+        PaintExpanded(kShadowPad + (g_currentW - kExpandedW) / 2.0f, kShadowPad,
+                      media, st);
+        if (haveClip) g_rt->PopLayer();
+    }
+    if (fraction < 0.98f) {
+        const float alpha = Clamp01(1.0f - fraction / 0.45f);
+        if (alpha > 0.0f) {
+            if (haveClip) {
+                g_rt->PushLayer(D2D1::LayerParameters(
+                                    notch.ToD2D(), clip.Get(),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    D2D1::Matrix3x2F::Identity(), alpha),
+                                g_contentLayer.Get());
+            }
+            PaintCollapsed(kShadowPad + (g_currentW - kCollapsedW) / 2.0f,
+                           kShadowPad + (g_currentH - kCollapsedH) / 2.0f, media,
+                           st);
+            if (haveClip) g_rt->PopLayer();
+        }
+    }
+
+    const HRESULT hr = g_rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+        return;  // next timer/media tick recreates and redraws
+    }
+    if (FAILED(hr)) return;
+
+    RECT windowRect{};
+    GetWindowRect(g_hwnd, &windowRect);
+    POINT dst{windowRect.left, windowRect.top};
+    SIZE size{winW, winH};
+    POINT src{0, 0};
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(g_hwnd, nullptr, &dst, &size, g_memDc, &src, 0, &blend,
+                        ULW_ALPHA);
+}
+
+// ---------------------------------------------------------------- window / animation
+// The window is larger than the notch by kShadowPad on every side (room for
+// the shadow); the visual notch stays centered at the top of the primary
+// monitor. WM_NCHITTEST makes the transparent padding click-through.
+static void ResizeWindow(float logicalW, float logicalH) {
     if (g_hwnd == nullptr) return;
     g_currentW = logicalW;
     g_currentH = logicalH;
-    const int w = ScaleI(logicalW);
-    const int h = ScaleI(logicalH);
+    const float dpi = DpiScale();
+    const int notchW = static_cast<int>(std::lround(logicalW * dpi));
+    const int notchH = static_cast<int>(std::lround(logicalH * dpi));
+    const int pad = static_cast<int>(std::lround(kShadowPad * dpi));
     const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor, v1
-    int x = (screenW - w) / 2;
-    if (x < 0) x = 0;
-    const int y = ScaleI(6);
-    SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    // True rounded corners (radius 32 expanded, half-height collapsed).
-    const int radius = std::min(ScaleI(kExpandedRadius), h / 2);
-    HRGN region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-    if (region) SetWindowRgn(g_hwnd, region, TRUE);  // system owns the region
+    int x = (screenW - notchW) / 2 - pad;
+    const int y = static_cast<int>(std::lround(6.0f * dpi)) - pad;
+    SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, notchW + pad * 2, notchH + pad * 2,
+                 SWP_NOACTIVATE);
+    Render();
+}
+
+// 60 fps only while something actually moves (playing equalizer/progress);
+// otherwise a slow 500 ms tick that just watches for the minute to change.
+static void UpdateUiTimer() {
+    if (g_hwnd == nullptr) return;
+    const MediaState media = SnapshotMedia();
+    const bool fast = media.isPlaying;
+    if (fast == g_uiTimerFast) return;
+    g_uiTimerFast = fast;
+    SetTimer(g_hwnd, kTimerUi, fast ? 16 : 500, nullptr);
 }
 
 static void StartAnimation(bool expand) {
@@ -577,17 +1192,15 @@ static void AnimationTick() {
     double t = static_cast<double>(now - g_animStartMs) / kAnimDurationMs;
     if (t >= 1.0) t = 1.0;
     const double e = EaseOutBack(t);
-    const int targetW = g_animTargetExpanded ? kExpandedW : kCollapsedW;
-    const int targetH = g_animTargetExpanded ? kExpandedH : kCollapsedH;
-    const int w = static_cast<int>(std::lround(g_animFromW + (targetW - g_animFromW) * e));
-    const int h = static_cast<int>(std::lround(g_animFromH + (targetH - g_animFromH) * e));
-    ResizeWindow(w, h);
+    const float targetW = g_animTargetExpanded ? kExpandedW : kCollapsedW;
+    const float targetH = g_animTargetExpanded ? kExpandedH : kCollapsedH;
+    const float w = g_animFromW + (targetW - g_animFromW) * static_cast<float>(e);
+    const float h = g_animFromH + (targetH - g_animFromH) * static_cast<float>(e);
     if (t >= 1.0) {
         KillTimer(g_hwnd, kTimerAnim);
         g_animating = false;
         g_expanded = g_animTargetExpanded;
         ResizeWindow(targetW, targetH);
-        InvalidateRect(g_hwnd, nullptr, FALSE);
         // Mouse state may have changed mid-animation: re-evaluate it, so a
         // hover that arrived during a collapse re-expands, and a leave that
         // arrived during an expand still collapses after the delay.
@@ -597,302 +1210,65 @@ static void AnimationTick() {
         } else if (g_expanded && !g_hovering) {
             SetTimer(g_hwnd, kTimerCollapse, kCollapseDelayMs, nullptr);
         }
-    }
-}
-
-// Button hit rects for the expanded layout (device pixels).
-static void GetButtonRects(float clientW, float clientH, Gdiplus::RectF& prev,
-                           Gdiplus::RectF& play, Gdiplus::RectF& next) {
-    const float cy = clientH - ScaleF(10.0f) - ScaleF(11.0f);
-    const float bw = ScaleF(34.0f);
-    const float bh = ScaleF(22.0f);
-    const float cx = clientW / 2.0f;
-    const float spacing = ScaleF(45.0f);
-    prev = Gdiplus::RectF(cx - spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh);
-    play = Gdiplus::RectF(cx - bw / 2.0f, cy - bh / 2.0f, bw, bh);
-    next = Gdiplus::RectF(cx + spacing - bw / 2.0f, cy - bh / 2.0f, bw, bh);
-}
-
-// ---------------------------------------------------------------- drawing
-static void DrawEqualizer(Gdiplus::Graphics& g, float x, float y, float maxH,
-                          bool playing) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    const float barW = ScaleF(2.0f);
-    const float gap = ScaleF(2.0f);
-    for (int i = 0; i < 5; ++i) {
-        float h = maxH * 0.3f;
-        if (playing) {
-            const double phase = g_frame * 0.45 + i * 1.3;
-            h = maxH * static_cast<float>(0.35 + 0.65 * (0.5 + 0.5 * std::sin(phase)));
-        }
-        g.FillRectangle(&white, x + i * (barW + gap), y + maxH - h, barW, h);
-    }
-}
-
-static void DrawRing(Gdiplus::Graphics& g, const Gdiplus::RectF& rc, bool playing) {
-    const Gdiplus::Color color = playing ? Gdiplus::Color(255, 48, 199, 89)   // #30C759
-                                         : Gdiplus::Color(255, 110, 110, 110);
-    Gdiplus::Pen pen(color, ScaleF(2.5f));
-    pen.SetAlignment(Gdiplus::PenAlignmentCenter);
-    g.DrawArc(&pen, rc, -90.0f, 360.0f);
-}
-
-static void DrawPrevIcon(Gdiplus::Graphics& g, Gdiplus::PointF c, float size) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    const float half = size / 2.0f;
-    g.FillRectangle(&white, c.X - half, c.Y - half, ScaleF(2.5f), size);
-    Gdiplus::PointF pts[3] = {Gdiplus::PointF(c.X + half, c.Y - half),
-                              Gdiplus::PointF(c.X + half, c.Y + half),
-                              Gdiplus::PointF(c.X - half + ScaleF(4.0f), c.Y)};
-    g.FillPolygon(&white, pts, 3);
-}
-static void DrawNextIcon(Gdiplus::Graphics& g, Gdiplus::PointF c, float size) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    const float half = size / 2.0f;
-    g.FillRectangle(&white, c.X + half - ScaleF(2.5f), c.Y - half, ScaleF(2.5f), size);
-    Gdiplus::PointF pts[3] = {Gdiplus::PointF(c.X - half, c.Y - half),
-                              Gdiplus::PointF(c.X - half, c.Y + half),
-                              Gdiplus::PointF(c.X + half - ScaleF(4.0f), c.Y)};
-    g.FillPolygon(&white, pts, 3);
-}
-static void DrawPlayPauseIcon(Gdiplus::Graphics& g, Gdiplus::PointF c, float size,
-                              bool isPlaying) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    const float half = size / 2.0f;
-    if (isPlaying) {
-        g.FillRectangle(&white, c.X - ScaleF(6.0f), c.Y - half, ScaleF(3.5f), size);
-        g.FillRectangle(&white, c.X + ScaleF(2.5f), c.Y - half, ScaleF(3.5f), size);
     } else {
-        Gdiplus::PointF pts[3] = {Gdiplus::PointF(c.X - half + ScaleF(2.0f), c.Y - half),
-                                  Gdiplus::PointF(c.X - half + ScaleF(2.0f), c.Y + half),
-                                  Gdiplus::PointF(c.X + half, c.Y)};
-        g.FillPolygon(&white, pts, 3);
+        ResizeWindow(w, h);
     }
 }
 
-static MediaState SnapshotMedia() {
-    std::lock_guard<std::mutex> lock(g_mediaMutex);
-    return g_media;
+// Client device px -> notch-local logical px.
+static void ClientToNotch(int x, int y, float& lx, float& ly) {
+    const float dpi = DpiScale();
+    lx = static_cast<float>(x) / dpi - kShadowPad;
+    ly = static_cast<float>(y) / dpi - kShadowPad;
 }
-static double DisplayPosition(const MediaState& media) {
-    double pos = media.positionSec;
-    if (media.isPlaying && media.durationSec > 0.0) {
-        const double elapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          media.updatedAt)
-                .count();
-        pos += elapsed;
-        if (pos > media.durationSec) pos = media.durationSec;
+static bool PointInNotch(float lx, float ly) {
+    if (lx < 0.0f || ly < 0.0f || lx > g_currentW || ly > g_currentH) {
+        return false;
     }
-    return pos;
+    const float r = std::min(kExpandedRadius, g_currentH / 2.0f);
+    const float cx = std::max(r, std::min(lx, g_currentW - r));
+    const float cy = std::max(r, std::min(ly, g_currentH - r));
+    const float dx = lx - cx;
+    const float dy = ly - cy;
+    return dx * dx + dy * dy <= r * r;
 }
-
-static void PaintCollapsed(Gdiplus::Graphics& g, float w, float h,
-                           const MediaState& media, const SYSTEMTIME& st) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    Gdiplus::SolidBrush dim(Gdiplus::Color(128, 255, 255, 255));  // rgba .5
-    auto fontTime = MakeFont(ScaleF(13.0f), true);
-    auto fontText = MakeFont(ScaleF(11.0f), false);
-    Gdiplus::StringFormat fmt;
-    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-    const std::wstring time = FormatClockHHMM(st);
-    const float timeX = ScaleF(12.0f);
-    g.DrawString(time.c_str(), -1, fontTime.get(), Gdiplus::RectF(timeX, 0.0f, w, h),
-                 &fmt, &white);
-    const float timeW = MeasureTextWidth(g, fontTime.get(), time);
-    const float sepX = timeX + timeW + ScaleF(8.0f);
-    const float eqW = media.isPlaying ? ScaleF(30.0f) : ScaleF(12.0f);
-    const float textW = std::max(0.0f, w - sepX - eqW);
-    std::wstring text;
-    Gdiplus::Brush* brush = &white;
-    if (media.hasSession && !media.title.empty()) {
-        text = media.title;
-        if (!media.artist.empty()) text += L"  \u2022  " + media.artist;
-    } else {
-        text = L"Tidak ada media diputar";
-        brush = &dim;
-    }
-    g.DrawString(text.c_str(), -1, fontText.get(),
-                 Gdiplus::RectF(sepX, 0.0f, textW, h), &fmt, brush);
-    if (media.isPlaying) {
-        const float maxH = ScaleF(14.0f);
-        DrawEqualizer(g, w - ScaleF(26.0f), (h - maxH) / 2.0f, maxH, true);
-    }
-}
-
-static void PaintExpanded(Gdiplus::Graphics& g, float w, float h,
-                          const MediaState& media, const SYSTEMTIME& st) {
-    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
-    Gdiplus::SolidBrush dim(Gdiplus::Color(128, 255, 255, 255));   // rgba .5
-    Gdiplus::SolidBrush dimmer(Gdiplus::Color(102, 255, 255, 255));
-    Gdiplus::SolidBrush track(Gdiplus::Color(56, 255, 255, 255));  // rgba .22
-    auto fontDate = MakeFont(ScaleF(11.0f), false);
-    auto fontTime = MakeFont(ScaleF(13.0f), true);
-    auto fontTitle = MakeFont(ScaleF(15.0f), true);
-    auto fontArtist = MakeFont(ScaleF(11.5f), false);
-    auto fontSmall = MakeFont(ScaleF(10.0f), false);
-    auto fontTiny = MakeFont(ScaleF(9.5f), false);
-
-    // Header: green ring (left), date + bold time (center), equalizer (right).
-    DrawRing(g, Gdiplus::RectF(ScaleF(14.0f), ScaleF(10.0f), ScaleF(20.0f), ScaleF(20.0f)),
-             media.isPlaying);
-    const std::wstring date = FormatDateShort(st);
-    const std::wstring time = FormatClockHHMM(st);
-    const float dateW = MeasureTextWidth(g, fontDate.get(), date);
-    const float timeW = MeasureTextWidth(g, fontTime.get(), time);
-    const float headerW = dateW + ScaleF(8.0f) + timeW;
-    float hx = (w - headerW) / 2.0f;
-    Gdiplus::StringFormat fmtLeft;
-    fmtLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    fmtLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    g.DrawString(date.c_str(), -1, fontDate.get(),
-                 Gdiplus::RectF(hx, ScaleF(8.0f), dateW, ScaleF(24.0f)), &fmtLeft, &dim);
-    hx += dateW + ScaleF(8.0f);
-    g.DrawString(time.c_str(), -1, fontTime.get(),
-                 Gdiplus::RectF(hx, ScaleF(8.0f), timeW, ScaleF(24.0f)), &fmtLeft, &white);
-    DrawEqualizer(g, w - ScaleF(36.0f), ScaleF(13.0f), ScaleF(14.0f), media.isPlaying);
-
-    // Artwork 62x62, rounded ~8px, left below the header.
-    const Gdiplus::RectF artRect(ScaleF(16.0f), ScaleF(36.0f), ScaleF(62.0f), ScaleF(62.0f));
-    if (media.artwork) {
-        Gdiplus::GraphicsPath clip;
-        AddRoundedRectPath(clip, artRect, ScaleF(8.0f));
-        g.SetClip(&clip);
-        g.DrawImage(media.artwork.get(), artRect);
-        g.ResetClip();
-    } else {
-        Gdiplus::SolidBrush placeholder(Gdiplus::Color(255, 38, 38, 38));
-        FillRoundedRect(g, artRect, ScaleF(8.0f), placeholder);
-    }
-
-    // Title / artist+album / source app, right of the artwork.
-    Gdiplus::StringFormat fmtEllipsis;
-    fmtEllipsis.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    fmtEllipsis.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    const float textX = ScaleF(90.0f);
-    const float textW = w - textX - ScaleF(16.0f);
-    const std::wstring title =
-        media.hasSession && !media.title.empty() ? media.title : L"Tidak ada media diputar";
-    g.DrawString(title.c_str(), -1, fontTitle.get(),
-                 Gdiplus::RectF(textX, ScaleF(38.0f), textW, ScaleF(22.0f)),
-                 &fmtEllipsis, &white);
-    std::wstring sub;
-    if (media.hasSession) {
-        sub = media.artist;
-        if (!media.album.empty()) {
-            if (!sub.empty()) sub += L"  \u2022  ";
-            sub += media.album;
-        }
-        if (sub.empty()) sub = L"Artis tidak diketahui";
-    }
-    if (!sub.empty()) {
-        g.DrawString(sub.c_str(), -1, fontArtist.get(),
-                     Gdiplus::RectF(textX, ScaleF(60.0f), textW, ScaleF(18.0f)),
-                     &fmtEllipsis, &dim);
-    }
-    if (media.hasSession && !media.sourceApp.empty()) {
-        g.DrawString(media.sourceApp.c_str(), -1, fontSmall.get(),
-                     Gdiplus::RectF(textX, ScaleF(78.0f), textW, ScaleF(16.0f)),
-                     &fmtEllipsis, &dimmer);
-    }
-
-    // Progress bar (4px, white fill on rgba .22 track) + elapsed / remaining.
-    const double pos = DisplayPosition(media);
-    const double dur = media.durationSec;
-    const Gdiplus::RectF barRect(ScaleF(16.0f), ScaleF(104.0f), w - ScaleF(32.0f),
-                                 ScaleF(4.0f));
-    FillRoundedRect(g, barRect, ScaleF(2.0f), track);
-    if (dur > 0.0) {
-        const double frac = std::max(0.0, std::min(1.0, pos / dur));
-        if (frac > 0.0) {
-            const Gdiplus::RectF fillRect(barRect.X, barRect.Y,
-                                          static_cast<float>(barRect.Width * frac),
-                                          barRect.Height);
-            FillRoundedRect(g, fillRect, ScaleF(2.0f), white);
-        }
-    }
-    const std::wstring elapsed = dur > 0.0 ? FormatDuration(pos, false) : L"00:00";
-    const std::wstring remaining =
-        dur > 0.0 ? FormatDuration(dur - pos, true) : L"-00:00";
-    Gdiplus::StringFormat fmtRight;
-    fmtRight.SetAlignment(Gdiplus::StringAlignmentFar);
-    g.DrawString(elapsed.c_str(), -1, fontTiny.get(),
-                 Gdiplus::RectF(barRect.X, ScaleF(110.0f), ScaleF(60.0f), ScaleF(12.0f)),
-                 &fmtLeft, &dim);
-    g.DrawString(remaining.c_str(), -1, fontTiny.get(),
-                 Gdiplus::RectF(barRect.GetRight() - ScaleF(60.0f), ScaleF(110.0f),
-                                ScaleF(60.0f), ScaleF(12.0f)),
-                 &fmtRight, &dim);
-
-    // Controls, centered at the bottom, ~45px apart, 17px white icons.
-    // Dots pagination is intentionally omitted: with one panel only it adds
-    // noise, and the bottom row is already used by the controls.
-    GetButtonRects(w, h, g_btnPrev, g_btnPlay, g_btnNext);
-    const float iconSize = ScaleF(17.0f);
-    DrawPrevIcon(g, Gdiplus::PointF(g_btnPrev.X + g_btnPrev.Width / 2.0f,
-                                    g_btnPrev.Y + g_btnPrev.Height / 2.0f),
-                 iconSize);
-    DrawPlayPauseIcon(g, Gdiplus::PointF(g_btnPlay.X + g_btnPlay.Width / 2.0f,
-                                         g_btnPlay.Y + g_btnPlay.Height / 2.0f),
-                      iconSize, media.isPlaying);
-    DrawNextIcon(g, Gdiplus::PointF(g_btnNext.X + g_btnNext.Width / 2.0f,
-                                    g_btnNext.Y + g_btnNext.Height / 2.0f),
-                 iconSize);
-}
-
-static void OnPaint() {
-    PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(g_hwnd, &ps);
-    RECT rc{};
-    GetClientRect(g_hwnd, &rc);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    if (w > 0 && h > 0) {
-        // Double buffer: draw to an offscreen bitmap, then blit once.
-        Gdiplus::Bitmap buffer(w, h, PixelFormat32bppARGB);
-        Gdiplus::Graphics g(&buffer);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-        Gdiplus::SolidBrush black(Gdiplus::Color(255, 0, 0, 0));
-        FillRoundedRect(g, Gdiplus::RectF(0.0f, 0.0f, static_cast<float>(w),
-                                          static_cast<float>(h)),
-                        static_cast<float>(std::min(ScaleI(kExpandedRadius), h / 2)),
-                        black);
-        const MediaState media = SnapshotMedia();
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        if (g_expanded || g_animating) {
-            PaintExpanded(g, static_cast<float>(w), static_cast<float>(h), media, st);
-        } else {
-            PaintCollapsed(g, static_cast<float>(w), static_cast<float>(h), media, st);
-        }
-        Gdiplus::Graphics screen(hdc);
-        screen.DrawImage(&buffer, 0, 0);
-    }
-    EndPaint(g_hwnd, &ps);
+static int ButtonAt(float lx, float ly) {
+    FRect prev, play, next;
+    GetButtonRects(prev, play, next);
+    if (prev.Contains(lx, ly)) return 0;
+    if (play.Contains(lx, ly)) return 1;
+    if (next.Contains(lx, ly)) return 2;
+    return -1;
 }
 
 // ---------------------------------------------------------------- window proc
-static bool PointInRectF(const Gdiplus::RectF& rc, int x, int y) {
-    return x >= rc.X && x <= rc.GetRight() && y >= rc.Y && y <= rc.GetBottom();
-}
-
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
+            g_hwnd = hwnd;  // CreateWindowEx has not returned yet
             ResizeWindow(kCollapsedW, kCollapsedH);
-            SetTimer(hwnd, kTimerUi, 100, nullptr);  // 10 fps: clock + equalizer
+            g_uiTimerFast = false;
+            SetTimer(hwnd, kTimerUi, 500, nullptr);
             return 0;
 
-        case WM_PAINT:
-            OnPaint();
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            Render();
+            EndPaint(hwnd, &ps);
             return 0;
-
+        }
         case WM_ERASEBKGND:
-            return 1;  // fully painted in WM_PAINT; avoids flicker
+            return 1;  // layered surface is fully presented in Render()
+
+        case WM_NCHITTEST: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            float lx = 0.0f, ly = 0.0f;
+            ClientToNotch(pt.x, pt.y, lx, ly);
+            // Transparent shadow padding (and rounded corners) click through.
+            return PointInNotch(lx, ly) ? HTCLIENT : HTTRANSPARENT;
+        }
 
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;  // never steal focus from the active app
@@ -909,33 +1285,42 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (!g_expanded && !g_animating && now >= g_hoverSuppressUntilMs) {
                 Expand();
             }
+            if (g_expanded && !g_animating) {
+                float lx = 0.0f, ly = 0.0f;
+                ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
+                const int hover = ButtonAt(lx, ly);
+                if (hover != g_hoverButton) {
+                    g_hoverButton = hover;
+                    Render();
+                }
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
             g_hovering = false;
+            if (g_hoverButton != -1) {
+                g_hoverButton = -1;
+                Render();
+            }
             if (g_expanded && !g_animating) {
                 SetTimer(hwnd, kTimerCollapse, kCollapseDelayMs, nullptr);
             }
             return 0;
 
         case WM_LBUTTONDOWN: {
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
+            float lx = 0.0f, ly = 0.0f;
+            ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
             if (g_expanded && !g_animating) {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                GetButtonRects(static_cast<float>(rc.right),
-                               static_cast<float>(rc.bottom), g_btnPrev, g_btnPlay,
-                               g_btnNext);
-                if (PointInRectF(g_btnPlay, x, y)) {
+                const int button = ButtonAt(lx, ly);
+                if (button == 1) {
                     SendMediaCommandAsync(MediaCommand::Toggle);
                     return 0;
                 }
-                if (PointInRectF(g_btnPrev, x, y)) {
+                if (button == 0) {
                     SendMediaCommandAsync(MediaCommand::Previous);
                     return 0;
                 }
-                if (PointInRectF(g_btnNext, x, y)) {
+                if (button == 2) {
                     SendMediaCommandAsync(MediaCommand::Next);
                     return 0;
                 }
@@ -949,8 +1334,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_TIMER:
             if (wParam == kTimerUi) {
-                ++g_frame;
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (g_uiTimerFast) {
+                    Render();  // equalizer + progress at ~60 fps while playing
+                } else {
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    if (st.wMinute != g_lastRenderedMinute) Render();
+                }
             } else if (wParam == kTimerAnim) {
                 AnimationTick();
             } else if (wParam == kTimerCollapse) {
@@ -960,8 +1350,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_DPICHANGED:
+            DiscardDeviceResources();  // DIB/artwork are rebuilt at the new DPI
             ResizeWindow(g_currentW, g_currentH);
-            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
         case kTrayMsg:
@@ -973,7 +1363,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case kMediaUpdatedMsg:
-            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateUiTimer();
+            Render();
             return 0;
 
         case WM_DESTROY:
@@ -983,6 +1374,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             RemoveTrayIcon();
             g_stopWorker.store(true);
             if (g_workerThread.joinable()) g_workerThread.join();
+            DiscardDeviceResources();
+            ReleaseDib();
             PostQuitMessage(0);
             return 0;
 
@@ -997,12 +1390,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
     }
-
-    Gdiplus::GdiplusStartupInput gdiplusInput;
-    if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr) !=
-        Gdiplus::Ok) {
-        return 1;
-    }
+    // COM (STA) for WIC on the UI thread; WinRT apartment for completeness
+    // (the UI thread itself never calls WinRT).
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     try {
         winrt::init_apartment(winrt::apartment_type::single_threaded);
     } catch (...) {
@@ -1016,22 +1406,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.hbrBackground = nullptr;  // layered window: nothing to erase
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) {
-        Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        CoUninitialize();
         return 1;
     }
 
     g_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kWindowClass, kAppName, WS_POPUP,
-        0, 0, kCollapsedW, kCollapsedH, nullptr, nullptr, hInstance, nullptr);
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kWindowClass, kAppName,
+        WS_POPUP, 0, 0, static_cast<int>(kCollapsedW + kShadowPad * 2.0f),
+        static_cast<int>(kCollapsedH + kShadowPad * 2.0f), nullptr, nullptr,
+        hInstance, nullptr);
     if (!g_hwnd) {
-        Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        CoUninitialize();
         return 1;
     }
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
-    UpdateWindow(g_hwnd);
+    Render();
     AddTrayIcon();
 
     g_workerThread = std::thread(MediaWorkerMain);
@@ -1044,6 +1436,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
 
     g_stopWorker.store(true);
     if (g_workerThread.joinable()) g_workerThread.join();
-    Gdiplus::GdiplusShutdown(g_gdiplusToken);
+    DiscardDeviceResources();
+    ReleaseDib();
+    g_formats = TextFormats{};
+    g_artworkBitmap.Reset();
+    g_wicFactory.Reset();
+    g_dwriteFactory.Reset();
+    g_d2dFactory.Reset();
+    CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
