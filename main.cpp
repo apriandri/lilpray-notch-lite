@@ -8,7 +8,11 @@
 // Dynamic Island and large rounded bottom corners. Collapsed is a slim
 // 308x38 pill (mini artwork, clock, track, green equalizer); expanded is
 // 430x182 (ring + date/time + equalizer header, 64px artwork, progress,
-// white circular play/pause button). The shape is one ID2D1PathGeometry
+// white circular play/pause button). Dragging the notch slides it
+// horizontally along the top edge (position remembered in the registry,
+// so it can be moved off the Chrome tab strip); double-click shrinks it
+// to a slim line at the top edge, hover brings the pill back. The shape
+// is one ID2D1PathGeometry
 // used for fill, content clip, shadow and hit-testing, so the concave
 // fillets are click-through exactly where they are transparent.
 //
@@ -83,6 +87,10 @@ constexpr wchar_t kWindowClass[] = L"LilprayNotchLite";
 constexpr wchar_t kAppName[] = L"LilprayNotchLite";
 constexpr wchar_t kRunKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// Own settings key (separate from the Run startup entry above): the dragged
+// horizontal position lives here and nowhere else.
+constexpr wchar_t kSettingsKey[] = L"Software\\LilprayNotchLite";
+constexpr wchar_t kCenterOffsetValue[] = L"CenterOffsetPermyriad";
 
 constexpr float kCollapsedW = 308.0f;  // logical px, slim pill (v3 preview)
 constexpr float kCollapsedH = 38.0f;
@@ -92,6 +100,14 @@ constexpr float kCollapsedBottomRadius = 22.0f;  // rounded bottom corners
 constexpr float kExpandedBottomRadius = 36.0f;
 constexpr float kCollapsedFillet = 14.0f;  // concave top corner fillets
 constexpr float kExpandedFillet = 16.0f;
+// Slim line (double-click): same width as the pill, ~7px tall, small
+// bottom radius and fillet so the outline stays valid at that height.
+constexpr float kSlimW = kCollapsedW;
+constexpr float kSlimH = 7.0f;
+constexpr float kSlimBottomRadius = 3.0f;
+constexpr float kSlimFillet = 4.0f;  // fillet + bottom radius <= kSlimH
+constexpr int kDragThresholdPx = 5;  // device px before a press becomes a drag
+constexpr float kEdgeMargin = 4.0f;  // logical px kept from the screen edges
 // Transparent window padding: room for the concave fillets + shadow on the
 // sides and below. Top padding is ZERO: the notch is flush with the top
 // edge of the screen, so nothing may be drawn (or shadowed) above y = 0.
@@ -109,6 +125,7 @@ constexpr UINT kMediaUpdatedMsg = WM_USER + 2;
 constexpr int kTrayIconId = 1;
 constexpr int kMenuStartup = 1001;
 constexpr int kMenuExit = 1002;
+constexpr int kMenuCenter = 1003;
 
 // ---------------------------------------------------------------- state
 struct MediaState {
@@ -141,10 +158,28 @@ struct FRect {
 };
 
 static HWND g_hwnd = nullptr;
+// Settled mode: expanded, collapsed pill, or slim line (g_slim implies
+// !g_expanded). While animating, g_animTarget* describe where it lands.
 static bool g_expanded = false;
+static bool g_slim = false;
 static bool g_hovering = false;
 static bool g_animating = false;
 static bool g_animTargetExpanded = false;
+static bool g_animTargetSlim = false;
+// Dragged position: notch center as a fraction of the primary screen width
+// away from screen center (-0.5..0.5), so it survives resolution/DPI
+// changes. Persisted to HKCU\Software\LilprayNotchLite on drag end.
+static double g_centerOffsetFraction = 0.0;
+// Press/drag tracking. A press on non-button area only becomes a click on
+// release (and only if it never crossed the drag threshold), so dragging
+// never triggers expand/collapse and releasing after a drag never clicks.
+static bool g_pressPending = false;   // left button down, click not yet fired
+static bool g_dragging = false;
+static bool g_ignoreNextUp = false;   // release after a double-click
+static POINT g_pressScreenPt{};
+static int g_pressCenterDevX = 0;     // notch center (device px) at press
+static ULONGLONG g_slimHoverArmAtMs = 0;  // hover restores slim only after this
+static bool g_suppressExpandUntilLeave = false;  // after slim -> pill restore
 static float g_currentW = kCollapsedW;  // logical notch size (float: smooth anim)
 static float g_currentH = kCollapsedH;
 static float g_animFromW = kCollapsedW;
@@ -154,6 +189,10 @@ static ULONGLONG g_hoverSuppressUntilMs = 0;  // after click-collapse, ignore ho
 static int g_hoverButton = -1;  // 0=prev, 1=play/pause, 2=next, -1=none
 static int g_lastRenderedMinute = -1;
 static bool g_uiTimerFast = false;
+
+// Defined in the window/animation section below; the tray menu needs them.
+static void ResizeWindow(float logicalW, float logicalH);
+static void RestoreFromSlim();
 
 static std::mutex g_mediaMutex;
 static MediaState g_media;
@@ -488,6 +527,53 @@ static bool SetStartupEnabled(bool enable) {
     return rc == ERROR_SUCCESS;
 }
 
+// Dragged position persistence: center offset stored as per-myriad
+// (1/10000) of the screen width in a signed REG_DWORD under our own key.
+// The Run startup entry is never touched here.
+static void LoadCenterOffset() {
+    g_centerOffsetFraction = 0.0;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_READ, &key) !=
+        ERROR_SUCCESS) {
+        return;
+    }
+    DWORD raw = 0;
+    DWORD size = sizeof(raw);
+    DWORD type = 0;
+    const LONG rc = RegQueryValueExW(key, kCenterOffsetValue, nullptr, &type,
+                                     reinterpret_cast<BYTE*>(&raw), &size);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(raw)) return;
+    const int permyriad = static_cast<int>(static_cast<int32_t>(raw));
+    const double fraction = static_cast<double>(permyriad) / 10000.0;
+    g_centerOffsetFraction = std::max(-0.5, std::min(0.5, fraction));
+}
+
+static void SaveCenterOffset() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const int permyriad = static_cast<int>(
+        std::lround(g_centerOffsetFraction * 10000.0));
+    const DWORD raw =
+        static_cast<DWORD>(static_cast<int32_t>(permyriad));
+    RegSetValueExW(key, kCenterOffsetValue, 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&raw), sizeof(raw));
+    RegCloseKey(key);
+}
+
+static void ClearSavedCenterOffset() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_SET_VALUE,
+                      &key) != ERROR_SUCCESS) {
+        return;
+    }
+    RegDeleteValueW(key, kCenterOffsetValue);
+    RegCloseKey(key);
+}
+
 static bool AddTrayIcon() {
     NOTIFYICONDATAW data{};
     data.cbSize = sizeof(data);
@@ -513,6 +599,8 @@ static void ShowTrayMenu() {
     const bool enabled = IsStartupEnabled();
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : MF_UNCHECKED),
                 kMenuStartup, L"Jalankan saat startup");
+    AppendMenuW(menu, MF_STRING, kMenuCenter, L"Posisi tengah");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Keluar");
     POINT pt{};
     GetCursorPos(&pt);
@@ -525,6 +613,14 @@ static void ShowTrayMenu() {
             MessageBoxW(g_hwnd, L"Tidak bisa mengubah pengaturan startup.",
                         L"Lilpray Notch Lite", MB_OK | MB_ICONWARNING);
         }
+    } else if (cmd == kMenuCenter) {
+        // Escape hatch if the notch was dragged somewhere awkward (or is
+        // a slim line the user cannot find): back to screen center, saved
+        // position cleared, slim line restored to the pill.
+        g_centerOffsetFraction = 0.0;
+        ClearSavedCenterOffset();
+        ResizeWindow(g_currentW, g_currentH);
+        if (g_slim || (g_animating && g_animTargetSlim)) RestoreFromSlim();
     } else if (cmd == kMenuExit) {
         DestroyWindow(g_hwnd);
     }
@@ -1064,12 +1160,24 @@ static void PaintExpanded(float ox, float oy, const MediaState& media,
 static float ExpandFraction() {
     return Clamp01((g_currentH - kCollapsedH) / (kExpandedH - kCollapsedH));
 }
+// 0 at the slim line, 1 at (and above) the collapsed pill height.
+static float SlimFraction() {
+    return Clamp01((g_currentH - kSlimH) / (kCollapsedH - kSlimH));
+}
 static float CurrentBottomRadius() {
+    if (g_currentH < kCollapsedH) {
+        const float f = SlimFraction();
+        return kSlimBottomRadius + (kCollapsedBottomRadius - kSlimBottomRadius) * f;
+    }
     const float f = ExpandFraction();
     return kCollapsedBottomRadius +
            (kExpandedBottomRadius - kCollapsedBottomRadius) * f;
 }
 static float CurrentFillet() {
+    if (g_currentH < kCollapsedH) {
+        const float f = SlimFraction();
+        return kSlimFillet + (kCollapsedFillet - kSlimFillet) * f;
+    }
     const float f = ExpandFraction();
     return kCollapsedFillet + (kExpandedFillet - kCollapsedFillet) * f;
 }
@@ -1203,7 +1311,10 @@ static void Render() {
         if (haveShape) g_rt->PopLayer();
     }
     if (fraction < 0.98f) {
-        const float alpha = Clamp01(1.0f - fraction / 0.45f);
+        // Also fade with height below the pill, so no clipped slice of the
+        // collapsed content shows inside the slim line.
+        const float alpha = Clamp01(1.0f - fraction / 0.45f) *
+                            Clamp01((g_currentH - kSlimH) / 16.0f);
         if (alpha > 0.0f) {
             if (haveShape) {
                 g_rt->PushLayer(D2D1::LayerParameters(
@@ -1244,6 +1355,30 @@ static void Render() {
 // top padding: the window's top edge is the screen's top edge (y = 0), so
 // the notch sits flush like a real notch. WM_NCHITTEST makes everything
 // outside the notch shape click-through.
+// Window x for a notch of the given device width: the notch center sits at
+// screen center + the dragged offset, clamped so the whole body including
+// its concave fillets stays on the primary monitor with a small margin.
+// Clamping is per current width, so expanding near an edge nudges the
+// notch inward and collapsing lets it return; the saved offset is kept.
+static int ClampCenterDevX(int centerDevX, int notchDevW) {
+    const float dpi = DpiScale();
+    const int fillet = static_cast<int>(std::lround(CurrentFillet() * dpi));
+    const int margin = static_cast<int>(std::lround(kEdgeMargin * dpi));
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor
+    const int halfBody = notchDevW / 2 + fillet + margin;
+    return std::max(halfBody, std::min(screenW - halfBody, centerDevX));
+}
+
+static int WindowXForNotchWidth(int notchDevW) {
+    const float dpi = DpiScale();
+    const int padX = static_cast<int>(std::lround(kPadX * dpi));
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor
+    const int desiredCenter = static_cast<int>(std::lround(
+        screenW / 2.0 + g_centerOffsetFraction * screenW));
+    const int center = ClampCenterDevX(desiredCenter, notchDevW);
+    return center - notchDevW / 2 - padX;
+}
+
 static void ResizeWindow(float logicalW, float logicalH) {
     if (g_hwnd == nullptr) return;
     g_currentW = logicalW;
@@ -1253,8 +1388,7 @@ static void ResizeWindow(float logicalW, float logicalH) {
     const int notchH = static_cast<int>(std::lround(logicalH * dpi));
     const int padX = static_cast<int>(std::lround(kPadX * dpi));
     const int padBottom = static_cast<int>(std::lround(kPadBottom * dpi));
-    const int screenW = GetSystemMetrics(SM_CXSCREEN);  // primary monitor
-    const int x = (screenW - notchW) / 2 - padX;
+    const int x = WindowXForNotchWidth(notchW);
     SetWindowPos(g_hwnd, HWND_TOPMOST, x, 0, notchW + padX * 2,
                  notchH + padBottom, SWP_NOACTIVATE);
     Render();
@@ -1271,8 +1405,9 @@ static void UpdateUiTimer() {
     SetTimer(g_hwnd, kTimerUi, fast ? 16 : 500, nullptr);
 }
 
-static void StartAnimation(bool expand) {
+static void StartAnimation(bool expand, bool slim) {
     g_animTargetExpanded = expand;
+    g_animTargetSlim = slim;
     g_animFromW = g_currentW;
     g_animFromH = g_currentH;
     g_animStartMs = GetTickCount64();
@@ -1282,34 +1417,61 @@ static void StartAnimation(bool expand) {
 static void Expand() {
     if (g_expanded && !g_animating) return;
     if (g_animating && g_animTargetExpanded) return;
-    StartAnimation(true);  // also reverses a collapse already in flight
+    StartAnimation(true, false);  // also reverses a collapse/slim in flight
 }
 static void Collapse() {
-    if (!g_expanded && !g_animating) return;
-    if (g_animating && !g_animTargetExpanded) return;
-    StartAnimation(false);  // also reverses an expand already in flight
+    if (!g_expanded && !g_slim && !g_animating) return;
+    if (g_animating && !g_animTargetExpanded && !g_animTargetSlim) return;
+    StartAnimation(false, false);  // also reverses an expand/slim in flight
+}
+static void ShrinkToSlim() {
+    if (g_slim && !g_animating) return;
+    if (g_animating && g_animTargetSlim) return;
+    KillTimer(g_hwnd, kTimerCollapse);
+    StartAnimation(false, true);
+}
+// Slim line -> pill. Hover-expand stays suppressed until the mouse leaves
+// once, so restoring does not instantly balloon into the expanded panel
+// while the cursor is still sitting on the notch.
+static void RestoreFromSlim() {
+    if (!g_slim && !(g_animating && g_animTargetSlim)) return;
+    g_suppressExpandUntilLeave = true;
+    StartAnimation(false, false);
 }
 static void AnimationTick() {
     const ULONGLONG now = GetTickCount64();
     double t = static_cast<double>(now - g_animStartMs) / kAnimDurationMs;
     if (t >= 1.0) t = 1.0;
     const double e = EaseOutBack(t);
-    const float targetW = g_animTargetExpanded ? kExpandedW : kCollapsedW;
-    const float targetH = g_animTargetExpanded ? kExpandedH : kCollapsedH;
+    const float targetW = g_animTargetExpanded ? kExpandedW
+                          : g_animTargetSlim   ? kSlimW
+                                               : kCollapsedW;
+    const float targetH = g_animTargetExpanded ? kExpandedH
+                          : g_animTargetSlim   ? kSlimH
+                                               : kCollapsedH;
     const float w = g_animFromW + (targetW - g_animFromW) * static_cast<float>(e);
     const float h = g_animFromH + (targetH - g_animFromH) * static_cast<float>(e);
     if (t >= 1.0) {
         KillTimer(g_hwnd, kTimerAnim);
         g_animating = false;
         g_expanded = g_animTargetExpanded;
+        g_slim = g_animTargetSlim;
+        if (g_slim) {
+            // Grace period: the cursor is still where the double-click
+            // happened; hover must not restore the pill immediately.
+            g_slimHoverArmAtMs = GetTickCount64() + 700;
+        }
         ResizeWindow(targetW, targetH);
         // Mouse state may have changed mid-animation: re-evaluate it, so a
         // hover that arrived during a collapse re-expands, and a leave that
-        // arrived during an expand still collapses after the delay.
-        if (!g_expanded && g_hovering &&
+        // arrived during an expand still collapses after the delay. Never
+        // while pressing/dragging, in slim mode, or right after a slim
+        // restore (that waits for the mouse to leave and come back).
+        if (!g_expanded && !g_slim && g_hovering && !g_pressPending &&
+            !g_dragging && !g_suppressExpandUntilLeave &&
             GetTickCount64() >= g_hoverSuppressUntilMs) {
             Expand();
-        } else if (g_expanded && !g_hovering) {
+        } else if (g_expanded && !g_hovering && !g_dragging) {
             SetTimer(g_hwnd, kTimerCollapse, kCollapseDelayMs, nullptr);
         }
     } else {
@@ -1365,11 +1527,52 @@ static int ButtonAt(float lx, float ly) {
     return -1;
 }
 
+// ---------------------------------------------------------------- dragging
+// Horizontal only, flush with the top edge throughout. The window surface
+// does not change while dragging, so this just moves it (no re-render);
+// the saved offset is updated in memory and written to the registry once,
+// when the drag ends.
+static int CurrentCenterDevX() {
+    RECT rc{};
+    GetWindowRect(g_hwnd, &rc);
+    const float dpi = DpiScale();
+    const int padX = static_cast<int>(std::lround(kPadX * dpi));
+    const int notchW = static_cast<int>(std::lround(g_currentW * dpi));
+    return rc.left + padX + notchW / 2;
+}
+
+static void DragMoveTo(int screenX) {
+    const float dpi = DpiScale();
+    const int padX = static_cast<int>(std::lround(kPadX * dpi));
+    const int notchW = static_cast<int>(std::lround(g_currentW * dpi));
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);
+    const int desired = g_pressCenterDevX + (screenX - g_pressScreenPt.x);
+    const int center = ClampCenterDevX(desired, notchW);
+    g_centerOffsetFraction =
+        (static_cast<double>(center) - screenW / 2.0) / screenW;
+    RECT rc{};
+    GetWindowRect(g_hwnd, &rc);
+    SetWindowPos(g_hwnd, HWND_TOPMOST, center - notchW / 2 - padX, 0,
+                 rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+}
+
+static void EndDrag() {
+    g_dragging = false;
+    SaveCenterOffset();  // written once, on release
+    if (!g_expanded) {
+        // Do not balloon open just because the cursor ends the drag
+        // hovering over the pill/line it just placed.
+        g_hoverSuppressUntilMs = GetTickCount64() + 600;
+        if (g_slim) g_slimHoverArmAtMs = GetTickCount64() + 700;
+    }
+}
+
 // ---------------------------------------------------------------- window proc
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
             g_hwnd = hwnd;  // CreateWindowEx has not returned yet
+            LoadCenterOffset();  // remembered drag position, clamped on use
             ResizeWindow(kCollapsedW, kCollapsedH);
             g_uiTimerFast = false;
             SetTimer(hwnd, kTimerUi, 500, nullptr);
@@ -1397,7 +1600,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;  // never steal focus from the active app
 
+        case WM_SETCURSOR: {
+            // Horizontal-resize cursor over draggable notch area hints that
+            // it can be slid along the top edge; buttons keep the arrow.
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                float lx = 0.0f, ly = 0.0f;
+                ClientToNotch(pt.x, pt.y, lx, ly);
+                const bool overButton =
+                    g_expanded && !g_animating && ButtonAt(lx, ly) >= 0;
+                SetCursor(LoadCursorW(nullptr, (g_dragging || !overButton)
+                                                   ? IDC_SIZEWE
+                                                   : IDC_ARROW));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
         case WM_MOUSEMOVE: {
+            if (g_pressPending || g_dragging) {
+                // Capture is held: screen coords, because the window itself
+                // moves under the cursor while dragging.
+                POINT pt{};
+                GetCursorPos(&pt);
+                if (!g_dragging) {
+                    const int dx = pt.x - g_pressScreenPt.x;
+                    const int dy = pt.y - g_pressScreenPt.y;
+                    if (std::max(std::abs(dx), std::abs(dy)) <=
+                        kDragThresholdPx) {
+                        return 0;  // still a potential click
+                    }
+                    g_dragging = true;
+                    g_pressPending = false;  // release will not click
+                    KillTimer(hwnd, kTimerCollapse);
+                    if (g_hoverButton != -1) {
+                        g_hoverButton = -1;
+                        Render();
+                    }
+                }
+                DragMoveTo(pt.x);
+                return 0;
+            }
             g_hovering = true;
             TRACKMOUSEEVENT tme{};
             tme.cbSize = sizeof(tme);
@@ -1406,7 +1651,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             TrackMouseEvent(&tme);
             KillTimer(hwnd, kTimerCollapse);
             const ULONGLONG now = GetTickCount64();
-            if (!g_expanded && !g_animating && now >= g_hoverSuppressUntilMs) {
+            if (g_slim && !g_animating) {
+                // Hovering the slim line brings the pill back, but only
+                // after the post-double-click grace period.
+                if (now >= g_slimHoverArmAtMs) RestoreFromSlim();
+                return 0;
+            }
+            if (!g_expanded && !g_slim && !g_animating &&
+                !g_suppressExpandUntilLeave &&
+                now >= g_hoverSuppressUntilMs) {
                 Expand();
             }
             if (g_expanded && !g_animating) {
@@ -1421,7 +1674,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (g_dragging || g_pressPending) return 0;  // capture owns it
             g_hovering = false;
+            g_suppressExpandUntilLeave = false;
             if (g_hoverButton != -1) {
                 g_hoverButton = -1;
                 Render();
@@ -1434,7 +1689,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONDOWN: {
             float lx = 0.0f, ly = 0.0f;
             ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
-            if (g_expanded && !g_animating) {
+            // Control buttons act immediately and are never drag handles.
+            if (g_expanded && !g_animating && !g_slim) {
                 const int button = ButtonAt(lx, ly);
                 if (button == 1) {
                     SendMediaCommandAsync(MediaCommand::Toggle);
@@ -1448,13 +1704,87 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     SendMediaCommandAsync(MediaCommand::Next);
                     return 0;
                 }
-                Collapse();
-                g_hoverSuppressUntilMs = GetTickCount64() + 600;
-                return 0;
             }
-            if (!g_expanded && !g_animating) Expand();
+            // Non-button area: record the press and capture. The click
+            // (expand/collapse/restore) fires on release only if the
+            // press never crossed the drag threshold, so dragging the
+            // expanded notch does not collapse it first.
+            g_pressPending = true;
+            g_dragging = false;
+            g_ignoreNextUp = false;
+            GetCursorPos(&g_pressScreenPt);
+            g_pressCenterDevX = CurrentCenterDevX();
+            KillTimer(hwnd, kTimerCollapse);
+            SetCapture(hwnd);
             return 0;
         }
+
+        case WM_LBUTTONUP: {
+            if (g_ignoreNextUp) {
+                g_ignoreNextUp = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            if (g_dragging) {
+                EndDrag();
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            if (!g_pressPending) return 0;
+            g_pressPending = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            float lx = 0.0f, ly = 0.0f;
+            ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
+            if (!PointInNotch(lx, ly)) return 0;
+            // Toggle by effective (target) mode, so a click mid-animation
+            // reverses it instead of being ignored.
+            const bool effSlim = g_animating ? g_animTargetSlim : g_slim;
+            const bool effExpanded =
+                g_animating ? g_animTargetExpanded : g_expanded;
+            if (effSlim) {
+                RestoreFromSlim();
+            } else if (effExpanded) {
+                Collapse();
+                g_hoverSuppressUntilMs = GetTickCount64() + 600;
+            } else {
+                Expand();
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            float lx = 0.0f, ly = 0.0f;
+            ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
+            if (g_expanded && !g_animating && !g_slim) {
+                const int button = ButtonAt(lx, ly);
+                if (button >= 0) {
+                    // Second click on a control: same as a normal click.
+                    SendMediaCommandAsync(button == 1   ? MediaCommand::Toggle
+                                          : button == 0 ? MediaCommand::Previous
+                                                        : MediaCommand::Next);
+                    return 0;
+                }
+            }
+            // The first click already toggled on its release; retarget the
+            // morph from wherever it currently is. The matching release
+            // must not toggle again.
+            g_pressPending = false;
+            g_dragging = false;
+            g_ignoreNextUp = true;
+            SetCapture(hwnd);
+            const bool effSlim = g_animating ? g_animTargetSlim : g_slim;
+            if (effSlim) {
+                RestoreFromSlim();
+            } else {
+                ShrinkToSlim();
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+            if (g_dragging) EndDrag();  // persist wherever it ended up
+            g_pressPending = false;
+            return 0;
 
         case WM_TIMER:
             if (wParam == kTimerUi) {
@@ -1469,7 +1799,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 AnimationTick();
             } else if (wParam == kTimerCollapse) {
                 KillTimer(hwnd, kTimerCollapse);
-                if (g_expanded && !g_hovering) Collapse();
+                if (g_expanded && !g_hovering && !g_dragging &&
+                    !g_pressPending)
+                    Collapse();
             }
             return 0;
 
@@ -1482,7 +1814,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (lParam == WM_RBUTTONUP) {
                 ShowTrayMenu();
             } else if (lParam == WM_LBUTTONDBLCLK) {
-                if (g_expanded) Collapse(); else Expand();
+                if (g_slim) RestoreFromSlim();
+                else if (g_expanded) Collapse();
+                else Expand();
             }
             return 0;
 
@@ -1525,7 +1859,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
