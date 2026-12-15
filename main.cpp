@@ -518,9 +518,9 @@ static void SendSeekAsync(double positionSec) {
             if (!session) return;
             const auto ticks =
                 static_cast<int64_t>(positionSec * 10000000.0);  // 100 ns units
-            session.TryChangePlaybackPositionAsync(
-                       winrt::Windows::Foundation::TimeSpan{ticks})
-                .get();
+            // C++/WinRT projection takes raw 100ns ticks (int64_t) here,
+            // not a TimeSpan (MSVC C2664 otherwise).
+            session.TryChangePlaybackPositionAsync(ticks).get();
         } catch (...) {
             // A seek the current app rejects is silently ignored.
         }
