@@ -4,6 +4,8 @@ Notch kecil di tengah atas layar Windows. Hanya 2 fitur: **jam** dan **sedang me
 
 🌐 **Landing page:** https://apriandri.github.io/lilpray-notch-lite/
 
+[![Landing page Lilpray Notch Lite](docs/screenshot.png)](https://apriandri.github.io/lilpray-notch-lite/)
+
 ## Fitur
 
 - Jam (`HH:MM`, tanggal + jam di mode besar)
