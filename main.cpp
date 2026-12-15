@@ -11,7 +11,11 @@
 // white circular play/pause button). Dragging the notch slides it
 // horizontally along the top edge (position remembered in the registry,
 // so it can be moved off the Chrome tab strip); double-click shrinks it
-// to a slim line at the top edge, hover brings the pill back. The shape
+// to a slim line at the top edge, hover brings the pill back. The expanded
+// progress bar is seekable when the player reports position support:
+// click jumps, drag scrubs with a preview, release sends
+// TryChangePlaybackPositionAsync from a background thread.
+// The shape
 // is one ID2D1PathGeometry
 // used for fill, content clip, shadow and hit-testing, so the concave
 // fillets are click-through exactly where they are transparent.
@@ -137,6 +141,7 @@ struct MediaState {
     std::wstring sourceApp;  // friendly app name, e.g. "Spotify"
     double positionSec = 0.0;
     double durationSec = 0.0;
+    bool canSeek = false;  // Controls().IsPlaybackPositionEnabled()
     std::chrono::steady_clock::time_point updatedAt =
         std::chrono::steady_clock::now();
     // Raw encoded thumbnail (JPEG/PNG) fetched by the worker; decoded with
@@ -187,6 +192,17 @@ static float g_animFromH = kCollapsedH;
 static ULONGLONG g_animStartMs = 0;
 static ULONGLONG g_hoverSuppressUntilMs = 0;  // after click-collapse, ignore hover
 static int g_hoverButton = -1;  // 0=prev, 1=play/pause, 2=next, -1=none
+// Seek / scrubbing (expanded progress bar). While scrubbing, the preview
+// position wins over SMTC polling; after release, the seeked position is
+// held until polling confirms it (or ~2 s), so the bar never jumps back.
+static bool g_scrubbing = false;
+static bool g_hoverSeek = false;
+static double g_scrubPosSec = 0.0;
+static std::wstring g_scrubKey;  // track the scrub started on
+static bool g_seekHoldActive = false;
+static double g_seekHoldPosSec = 0.0;
+static std::wstring g_seekHoldKey;
+static std::chrono::steady_clock::time_point g_seekHoldAt{};
 static int g_lastRenderedMinute = -1;
 static bool g_uiTimerFast = false;
 
@@ -403,6 +419,13 @@ static void PollMediaOnce(
             next.isPlaying =
                 playback.PlaybackStatus() ==
                 smtc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            try {
+                auto controls = playback.Controls();
+                next.canSeek =
+                    controls && controls.IsPlaybackPositionEnabled();
+            } catch (...) {
+                next.canSeek = false;  // player does not report seek support
+            }
         }
         auto timeline = session.GetTimelineProperties();
         if (timeline) {
@@ -476,6 +499,30 @@ static void SendMediaCommandAsync(MediaCommand command) {
             }
         } catch (...) {
             // A command that the current app rejects is silently ignored.
+        }
+    }).detach();
+}
+
+// Seek to an absolute position (seconds). Same pattern as the transport
+// commands: fresh session lookup on a background thread, never .get() on
+// the UI thread. Players that do not support seeking simply ignore it.
+static void SendSeekAsync(double positionSec) {
+    if (positionSec < 0.0) positionSec = 0.0;
+    std::thread([positionSec]() {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            auto manager =
+                smtc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            if (!manager) return;
+            auto session = manager.GetCurrentSession();
+            if (!session) return;
+            const auto ticks =
+                static_cast<int64_t>(positionSec * 10000000.0);  // 100 ns units
+            session.TryChangePlaybackPositionAsync(
+                       winrt::Windows::Foundation::TimeSpan{ticks})
+                .get();
+        } catch (...) {
+            // A seek the current app rejects is silently ignored.
         }
     }).detach();
 }
@@ -892,11 +939,56 @@ static void GetButtonRects(FRect& prev, FRect& play, FRect& next) {
     next = FRect{cx + spacing - 22.0f, cy - 22.0f, 44.0f, 44.0f};
 }
 
+// Progress bar geometry (expanded layout, notch-local logical px). The
+// hit rect is taller than the 5px bar, extended mostly upward: artwork
+// ends at y=106 and the play button hit rect starts at y=126, so
+// 111..126 is free. Drawing and hit-testing share these rects.
+static FRect ProgressBarRect() {
+    return FRect{22.0f, 120.0f, kExpandedW - 44.0f, 5.0f};
+}
+static FRect ProgressHitRect() {
+    const FRect bar = ProgressBarRect();
+    return FRect{bar.x, 111.0f, bar.w, 15.0f};
+}
+static bool SeekAvailable(const MediaState& media) {
+    return media.hasSession && media.canSeek && media.durationSec > 0.0;
+}
+// Notch-local x -> seek position in seconds, clamped to 0..duration.
+static double SeekPositionAt(float lx, const MediaState& media) {
+    const FRect bar = ProgressBarRect();
+    double frac = (static_cast<double>(lx) - bar.x) / bar.w;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    return frac * media.durationSec;
+}
+
 static MediaState SnapshotMedia() {
     std::lock_guard<std::mutex> lock(g_mediaMutex);
     return g_media;
 }
 static double DisplayPosition(const MediaState& media) {
+    if (g_scrubbing) {
+        // Scrub preview: polling must not overwrite it mid-drag.
+        double preview = g_scrubPosSec;
+        if (preview < 0.0) preview = 0.0;
+        if (media.durationSec > 0.0 && preview > media.durationSec)
+            preview = media.durationSec;
+        return preview;
+    }
+    if (g_seekHoldActive && media.artworkKey == g_seekHoldKey) {
+        const double heldFor =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          g_seekHoldAt)
+                .count();
+        if (heldFor < 2.0) {
+            double held = g_seekHoldPosSec;
+            if (media.isPlaying) held += heldFor;
+            if (held < 0.0) held = 0.0;
+            if (media.durationSec > 0.0 && held > media.durationSec)
+                held = media.durationSec;
+            return held;
+        }
+    }
     double pos = media.positionSec;
     if (media.isPlaying && media.durationSec > 0.0) {
         const double elapsed =
@@ -1096,27 +1188,42 @@ static void PaintExpanded(float ox, float oy, const MediaState& media,
                      FRect{textX, oy + 86.0f, textW, 16.0f});
     }
 
-    // Progress bar (5px, white fill on rgba .18 track).
+    // Progress bar (5px, white fill on rgba .18 track). Interactive when
+    // the player supports seeking: click jumps, drag scrubs with preview.
     const double pos = DisplayPosition(media);
     const double dur = media.durationSec;
-    const FRect bar{ox + 22.0f, oy + 120.0f, kExpandedW - 44.0f, 5.0f};
+    FRect bar = ProgressBarRect();
+    bar.x += ox;
+    bar.y += oy;
     SetBrushWhite(0.18f);
     FillRounded(bar, 2.5f);
+    float fillW = 0.0f;
     if (dur > 0.0) {
         const double frac = std::max(0.0, std::min(1.0, pos / dur));
+        fillW = static_cast<float>(bar.w * frac);
         if (frac > 0.0) {
-            const float fillW =
-                std::max(bar.h, static_cast<float>(bar.w * frac));
             SetBrushWhite(1.0f);
-            FillRounded(FRect{bar.x, bar.y, fillW, bar.h}, 2.5f);
+            FillRounded(FRect{bar.x, bar.y, std::max(bar.h, fillW), bar.h},
+                        2.5f);
         }
+    }
+    if (SeekAvailable(media) && (g_hoverSeek || g_scrubbing) &&
+        !g_animating) {
+        // Knob at the fill end: signals the bar can be dragged.
+        const float knobR = g_scrubbing ? 7.0f : 6.0f;
+        const float knobX =
+            std::max(bar.x, std::min(bar.Right(), bar.x + fillW));
+        SetBrushWhite(1.0f);
+        const D2D1_ELLIPSE knob = D2D1::Ellipse(
+            D2D1::Point2F(knobX, bar.CenterY()), knobR, knobR);
+        g_rt->FillEllipse(&knob, g_brush.Get());
     }
 
     // Bottom row: elapsed (left), controls (center), remaining (right).
     const std::wstring elapsed = dur > 0.0 ? FormatDuration(pos, false) : L"00:00";
     const std::wstring remaining =
         dur > 0.0 ? FormatDuration(dur - pos, true) : L"-00:00";
-    SetBrushWhite(0.55f);
+    SetBrushWhite(g_scrubbing ? 1.0f : 0.55f);
     DrawTextLine(elapsed, g_formats.tinyLeft.Get(),
                  FRect{ox + 22.0f, oy + 138.0f, 60.0f, 24.0f});
     DrawTextLine(remaining, g_formats.tinyRight.Get(),
@@ -1468,10 +1575,11 @@ static void AnimationTick() {
         // while pressing/dragging, in slim mode, or right after a slim
         // restore (that waits for the mouse to leave and come back).
         if (!g_expanded && !g_slim && g_hovering && !g_pressPending &&
-            !g_dragging && !g_suppressExpandUntilLeave &&
+            !g_dragging && !g_scrubbing && !g_suppressExpandUntilLeave &&
             GetTickCount64() >= g_hoverSuppressUntilMs) {
             Expand();
-        } else if (g_expanded && !g_hovering && !g_dragging) {
+        } else if (g_expanded && !g_hovering && !g_dragging &&
+                   !g_scrubbing) {
             SetTimer(g_hwnd, kTimerCollapse, kCollapseDelayMs, nullptr);
         }
     } else {
@@ -1611,15 +1719,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ClientToNotch(pt.x, pt.y, lx, ly);
                 const bool overButton =
                     g_expanded && !g_animating && ButtonAt(lx, ly) >= 0;
-                SetCursor(LoadCursorW(nullptr, (g_dragging || !overButton)
-                                                   ? IDC_SIZEWE
-                                                   : IDC_ARROW));
+                const bool overSeek =
+                    g_expanded && !g_animating && !overButton &&
+                    ProgressHitRect().Contains(lx, ly) &&
+                    SeekAvailable(SnapshotMedia());
+                SetCursor(LoadCursorW(
+                    nullptr, (g_scrubbing || overSeek) ? IDC_HAND
+                             : (g_dragging || !overButton) ? IDC_SIZEWE
+                                                           : IDC_ARROW));
                 return TRUE;
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         case WM_MOUSEMOVE: {
+            if (g_scrubbing) {
+                // Capture is held and the window does not move, so client
+                // coords stay valid even outside the bar (clamped inside).
+                float lx = 0.0f, ly = 0.0f;
+                ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx,
+                              ly);
+                const MediaState media = SnapshotMedia();
+                g_scrubPosSec = SeekPositionAt(lx, media);
+                Render();  // preview fill + elapsed/remaining follow
+                return 0;
+            }
             if (g_pressPending || g_dragging) {
                 // Capture is held: screen coords, because the window itself
                 // moves under the cursor while dragging.
@@ -1666,19 +1790,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 float lx = 0.0f, ly = 0.0f;
                 ClientToNotch(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), lx, ly);
                 const int hover = ButtonAt(lx, ly);
-                if (hover != g_hoverButton) {
+                const bool hoverSeek =
+                    hover < 0 && ProgressHitRect().Contains(lx, ly) &&
+                    SeekAvailable(SnapshotMedia());
+                if (hover != g_hoverButton || hoverSeek != g_hoverSeek) {
                     g_hoverButton = hover;
+                    g_hoverSeek = hoverSeek;
                     Render();
                 }
             }
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (g_dragging || g_pressPending) return 0;  // capture owns it
+            if (g_dragging || g_pressPending || g_scrubbing)
+                return 0;  // capture owns it; never collapse mid-scrub
             g_hovering = false;
             g_suppressExpandUntilLeave = false;
-            if (g_hoverButton != -1) {
+            if (g_hoverButton != -1 || g_hoverSeek) {
                 g_hoverButton = -1;
+                g_hoverSeek = false;
                 Render();
             }
             if (g_expanded && !g_animating) {
@@ -1705,6 +1835,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
             }
+            // Progress bar: click jumps, drag scrubs. The bar is never a
+            // notch drag handle. Preview starts now; the seek itself is
+            // sent on release, so a plain click seeks to the click point.
+            if (g_expanded && !g_animating && !g_slim &&
+                ProgressHitRect().Contains(lx, ly)) {
+                const MediaState media = SnapshotMedia();
+                if (SeekAvailable(media)) {
+                    g_scrubbing = true;
+                    g_scrubKey = media.artworkKey;
+                    g_scrubPosSec = SeekPositionAt(lx, media);
+                    g_hoverSeek = true;
+                    if (g_hoverButton != -1) g_hoverButton = -1;
+                    KillTimer(hwnd, kTimerCollapse);
+                    SetCapture(hwnd);
+                    Render();
+                    return 0;
+                }
+                // Seek unsupported / live / no duration: fall through to
+                // the normal press handling below, bar stays display-only.
+            }
             // Non-button area: record the press and capture. The click
             // (expand/collapse/restore) fires on release only if the
             // press never crossed the drag threshold, so dragging the
@@ -1720,6 +1870,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_LBUTTONUP: {
+            if (g_scrubbing) {
+                g_scrubbing = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                const MediaState media = SnapshotMedia();
+                if (SeekAvailable(media) && media.artworkKey == g_scrubKey) {
+                    SendSeekAsync(g_scrubPosSec);
+                    // Hold the seeked position until polling confirms it,
+                    // so the bar does not jump back to the old position.
+                    g_seekHoldActive = true;
+                    g_seekHoldPosSec = g_scrubPosSec;
+                    g_seekHoldKey = g_scrubKey;
+                    g_seekHoldAt = std::chrono::steady_clock::now();
+                }
+                Render();
+                return 0;
+            }
             if (g_ignoreNextUp) {
                 g_ignoreNextUp = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
@@ -1764,6 +1930,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                                         : MediaCommand::Next);
                     return 0;
                 }
+                if (ProgressHitRect().Contains(lx, ly)) {
+                    // Double-click on the bar seeks; it must not shrink
+                    // the notch to the slim line. Start a fresh scrub;
+                    // its release sends the seek like a normal click.
+                    const MediaState media = SnapshotMedia();
+                    if (SeekAvailable(media)) {
+                        g_scrubbing = true;
+                        g_scrubKey = media.artworkKey;
+                        g_scrubPosSec = SeekPositionAt(lx, media);
+                        g_hoverSeek = true;
+                        g_pressPending = false;
+                        g_ignoreNextUp = false;
+                        KillTimer(hwnd, kTimerCollapse);
+                        SetCapture(hwnd);
+                        Render();
+                        return 0;
+                    }
+                }
             }
             // The first click already toggled on its release; retarget the
             // morph from wherever it currently is. The matching release
@@ -1783,6 +1967,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_CAPTURECHANGED:
             if (g_dragging) EndDrag();  // persist wherever it ended up
+            if (g_scrubbing) {
+                // Capture taken away mid-scrub: cancel the preview, do
+                // not seek to a position the user never released on.
+                g_scrubbing = false;
+                Render();
+            }
             g_pressPending = false;
             return 0;
 
@@ -1800,7 +1990,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (wParam == kTimerCollapse) {
                 KillTimer(hwnd, kTimerCollapse);
                 if (g_expanded && !g_hovering && !g_dragging &&
-                    !g_pressPending)
+                    !g_pressPending && !g_scrubbing)
                     Collapse();
             }
             return 0;
@@ -1820,10 +2010,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
 
-        case kMediaUpdatedMsg:
+        case kMediaUpdatedMsg: {
+            const MediaState media = SnapshotMedia();
+            if (g_scrubbing && media.artworkKey != g_scrubKey) {
+                g_scrubbing = false;  // track changed under the scrub
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            if (g_seekHoldActive) {
+                const double heldFor =
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - g_seekHoldAt)
+                        .count();
+                double expected = g_seekHoldPosSec;
+                if (media.isPlaying) expected += heldFor;
+                const bool confirmed =
+                    media.artworkKey == g_seekHoldKey &&
+                    std::abs(media.positionSec - expected) < 1.5;
+                if (confirmed || heldFor >= 2.0 ||
+                    media.artworkKey != g_seekHoldKey) {
+                    g_seekHoldActive = false;  // polling is truth again
+                }
+            }
             UpdateUiTimer();
             Render();
             return 0;
+        }
 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerUi);
