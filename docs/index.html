@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Lilpray Notch Lite — notch kecil menempel di tepi atas layar Windows untuk jam dan lagu yang sedang diputar. Native C++ Direct2D, 122 KB, tanpa Electron, tanpa installer. Bisa digeser sepanjang tepi atas.">
+<meta name="theme-color" content="#050608">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Lilpray Notch Lite — Jam dan lagu, di notch kecil di atas layar">
+<meta property="og:description" content="Notch Windows native C++ 122 KB: jam + Now Playing saja. Menempel di tepi atas layar, bisa digeser, double-click jadi garis tipis. Tanpa Electron, tanpa installer, tanpa akun.">
+<meta property="og:url" content="https://apriandri.github.io/lilpray-notch-lite/">
+<title>Lilpray Notch Lite — Jam dan lagu, di notch kecil di atas layar</title>
+<style>
+  :root{
+    --bg:#050608;
+    --surface:rgba(255,255,255,.06);
+    --text:#ffffff;
+    --dim:rgba(255,255,255,.6);
+    --dim2:rgba(255,255,255,.45);
+    --line:rgba(255,255,255,.12);
+    --green:#30C759;
+    --grad:linear-gradient(90deg,#19B8FF,#2D5BFF 55%,#7B4BFF);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+    line-height:1.55;
+  }
+  a{color:inherit}
+  .wrap{max-width:960px;margin:0 auto;padding:0 20px}
+  /* ---------- nav ---------- */
+  header.nav{
+    position:sticky;top:0;z-index:10;
+    background:rgba(5,6,8,.85);backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line);
+  }
+  .nav-in{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:16px;text-decoration:none}
+  .brand .dot{width:12px;height:12px;border-radius:50%;background:var(--grad);flex-shrink:0}
+  .nav-links{display:flex;gap:22px;font-size:14px;color:var(--dim)}
+  .nav-links a{text-decoration:none}
+  .nav-links a:hover{color:#fff}
+  .btn{
+    display:inline-block;text-decoration:none;font-weight:600;font-size:14px;
+    border-radius:9px;padding:11px 18px;cursor:pointer;border:0;
+  }
+  .btn-light{background:#fff;color:#000}
+  .btn-light:hover{background:#e8e8e8}
+  .btn-ghost{border:1px solid rgba(255,255,255,.25);color:#fff;background:transparent}
+  .btn-ghost:hover{border-color:rgba(255,255,255,.55)}
+  .btn-sm{padding:8px 14px;font-size:13px}
+  /* ---------- hero ---------- */
+  .hero{text-align:center;padding:64px 0 8px;position:relative;overflow:hidden}
+  .hero::before{
+    content:"";position:absolute;left:50%;top:-180px;width:640px;height:360px;
+    transform:translateX(-50%);background:radial-gradient(ellipse at center,rgba(45,91,255,.28),transparent 65%);
+    pointer-events:none;
+  }
+  .badge{
+    display:inline-block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;
+    color:#9ecbff;border:1px solid rgba(25,184,255,.35);border-radius:999px;padding:6px 12px;
+  }
+  h1{font-size:clamp(30px,6vw,48px);line-height:1.15;margin:18px 0 12px;letter-spacing:-.01em}
+  .lede{color:var(--dim);font-size:17px;max-width:560px;margin:0 auto 26px}
+  .hero-cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+  .hero-note{font-size:12px;color:var(--dim2);margin-top:14px}
+  /* ---------- demo notch v3: flush top, concave corners ---------- */
+  .demo{padding:36px 0 8px;text-align:center}
+  .demo-hint{font-size:12px;color:var(--dim2);margin-top:14px}
+  .stage{
+    position:relative;height:248px;border-radius:16px;overflow:hidden;
+    background:linear-gradient(135deg,#1b2a6b,#3a6ea5 45%,#71b280 78%,#f6c177);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);
+  }
+  .stage::after{
+    content:"";position:absolute;inset:auto 0 0 0;height:44%;
+    background:linear-gradient(to top,rgba(0,0,0,.28),transparent);pointer-events:none;
+  }
+  .notch-wrap{
+    position:absolute;top:0;left:50%;transform:translateX(calc(-50% + var(--dx,0px)));
+    width:308px;max-width:94%;
+  }
+  .notch{
+    position:relative;background:#000;color:#fff;text-align:left;cursor:grab;
+    height:38px;border-radius:0 0 22px 22px;
+    box-shadow:0 14px 34px rgba(0,0,0,.45);
+    transition:height .38s cubic-bezier(.34,1.32,.5,1),border-radius .38s cubic-bezier(.34,1.32,.5,1);
+    overflow:visible;touch-action:none;user-select:none;-webkit-user-select:none;
+  }
+  .notch:active{cursor:grabbing}
+  /* concave (inverted) top corners */
+  .notch::before,.notch::after{
+    content:"";position:absolute;top:0;width:15px;height:15px;pointer-events:none;
+    transition:width .38s,height .38s;
+  }
+  .notch::before{left:-15px;background:radial-gradient(circle at 0 100%,transparent 14.5px,#000 15px)}
+  .notch::after{right:-15px;background:radial-gradient(circle at 100% 100%,transparent 14.5px,#000 15px)}
+  .notch-wrap.expanded{width:430px}
+  .notch-wrap.expanded .notch{height:182px;border-radius:0 0 36px 36px}
+  .notch-wrap.expanded .notch::before{left:-17px;width:17px;height:17px;background:radial-gradient(circle at 0 100%,transparent 16.5px,#000 17px)}
+  .notch-wrap.expanded .notch::after{right:-17px;width:17px;height:17px;background:radial-gradient(circle at 100% 100%,transparent 16.5px,#000 17px)}
+  .notch-wrap{transition:width .38s cubic-bezier(.34,1.32,.5,1)}
+  .notch-wrap.slim .notch{height:7px;border-radius:0 0 4px 4px;cursor:pointer}
+  .notch-wrap.slim .notch::before{left:-5px;width:5px;height:5px;background:radial-gradient(circle at 0 100%,transparent 4.5px,#000 5px)}
+  .notch-wrap.slim .notch::after{right:-5px;width:5px;height:5px;background:radial-gradient(circle at 100% 100%,transparent 4.5px,#000 5px)}
+  .notch-inner{overflow:hidden;height:100%;border-radius:inherit}
+  /* collapsed pill */
+  .notch-collapsed{
+    display:flex;align-items:center;gap:10px;height:38px;padding:0 16px;
+    font-size:13px;white-space:nowrap;
+    transition:opacity .18s;
+  }
+  .n-art-mini{
+    width:22px;height:22px;border-radius:6px;flex:none;
+    background:linear-gradient(135deg,#19B8FF,#2D5BFF 55%,#7B4BFF);
+  }
+  .notch-collapsed .t{font-weight:700;font-size:13px}
+  .notch-collapsed .song{color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .bars{display:flex;gap:2.5px;align-items:center;height:16px;margin-left:auto;flex:none}
+  .bars i{width:3px;background:var(--green);border-radius:2px;display:block;height:6px;animation:eq .9s ease-in-out infinite alternate}
+  .bars i:nth-child(2){animation-delay:-.3s}
+  .bars i:nth-child(3){animation-delay:-.6s}
+  .bars i:nth-child(4){animation-delay:-.15s}
+  .bars i:nth-child(5){animation-delay:-.45s}
+  .notch.paused .bars i{animation-play-state:paused;height:4px;background:rgba(255,255,255,.35)}
+  @keyframes eq{from{height:4px}to{height:15px}}
+  /* expanded */
+  .notch-expanded{
+    padding:14px 22px 16px;height:182px;opacity:0;pointer-events:none;
+    transition:opacity .22s ease .05s;display:none;
+  }
+  .notch-wrap.expanded .notch-expanded{display:block;opacity:1;pointer-events:auto}
+  .notch-wrap.expanded .notch-collapsed{display:none}
+  .notch-wrap.slim .notch-collapsed,.notch-wrap.slim .notch-expanded{opacity:0;pointer-events:none}
+  .n-head{display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:rgba(255,255,255,.55)}
+  .n-head .when b{color:#fff;font-size:14px;margin-left:8px}
+  .ring{
+    width:24px;height:24px;border-radius:50%;border:2px solid var(--green);flex:none;
+    display:grid;place-items:center;
+  }
+  .ring i{width:6px;height:6px;border-radius:50%;background:var(--green);display:block}
+  .notch.paused .ring{border-color:rgba(255,255,255,.35)}
+  .notch.paused .ring i{background:rgba(255,255,255,.35)}
+  .n-head .bars{margin-left:0}
+  .n-song{display:flex;gap:16px;margin-top:14px;align-items:center}
+  .n-art{
+    width:64px;height:64px;border-radius:14px;flex-shrink:0;
+    background:linear-gradient(135deg,#19B8FF,#2D5BFF 55%,#7B4BFF);
+    display:flex;align-items:center;justify-content:center;font-size:26px;color:#fff;
+    box-shadow:0 8px 20px rgba(45,91,255,.35);
+  }
+  .n-title{font-size:16px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .n-artist{font-size:12.5px;color:rgba(255,255,255,.55);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .n-app{font-size:11px;color:rgba(255,255,255,.38);margin-top:2px}
+  .n-prog{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:11px;color:rgba(255,255,255,.55)}
+  .n-track{flex:1;height:5px;border-radius:3px;background:rgba(255,255,255,.18);overflow:hidden}
+  .n-fill{display:block;height:100%;width:70%;background:#fff;border-radius:3px}
+  .n-ctl{display:flex;align-items:center;justify-content:space-between;margin-top:10px}
+  .n-ctl .time{font-size:11px;color:rgba(255,255,255,.5);width:44px}
+  .n-ctl .time.r{text-align:right}
+  .n-ctl .btns{display:flex;align-items:center;gap:26px}
+  .n-ctl button{
+    background:none;border:0;color:#fff;cursor:pointer;padding:4px;
+    display:flex;align-items:center;justify-content:center;
+  }
+  .n-ctl button:hover{opacity:.75}
+  .n-ctl svg{width:20px;height:20px;fill:#fff}
+  .n-ctl .play{
+    width:42px;height:42px;border-radius:50%;background:#fff;padding:0;
+    transition:transform .15s;
+  }
+  .n-ctl .play:hover{opacity:1;transform:scale(1.07)}
+  .n-ctl .play svg{width:17px;height:17px;fill:#000}
+  /* ---------- sections ---------- */
+  section.block{padding:56px 0 8px}
+  h2{font-size:26px;margin:0 0 8px;letter-spacing:-.01em}
+  .sub{color:var(--dim);margin:0 0 24px;max-width:620px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .card b{font-size:15px}
+  .card p{margin:6px 0 0;font-size:14px;color:var(--dim)}
+  .card .ic{font-size:20px}
+  table{width:100%;border-collapse:collapse;font-size:14px;background:var(--surface);border-radius:14px;overflow:hidden}
+  th,td{padding:13px 16px;text-align:left;border-bottom:1px solid var(--line)}
+  tr:last-child th,tr:last-child td{border-bottom:0}
+  th{color:var(--dim);font-weight:600}
+  td strong{font-size:15px}
+  .spec{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+  .spec li{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:13px 16px;font-size:14px}
+  .spec li b{display:block;font-size:14px}
+  .spec li span{color:var(--dim);font-size:13px}
+  .steps{margin:0;padding-left:22px;display:grid;gap:8px;font-size:14px;color:var(--dim)}
+  .steps b{color:#fff}
+  .dl-box{
+    background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:28px;text-align:center;
+    position:relative;overflow:hidden;
+  }
+  .dl-box::before{
+    content:"";position:absolute;left:50%;top:-90px;width:420px;height:180px;transform:translateX(-50%);
+    background:radial-gradient(ellipse at center,rgba(123,75,255,.25),transparent 65%);pointer-events:none;
+  }
+  .dl-box h2{position:relative}
+  .dl-box p{position:relative;color:var(--dim)}
+  .dl-cta{position:relative;display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:20px}
+  .fine{font-size:12px;color:var(--dim2);margin-top:16px;position:relative}
+  .fine a{color:#9ecbff}
+  footer{border-top:1px solid var(--line);margin-top:64px;padding:28px 0 40px;color:var(--dim2);font-size:13px}
+  footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  footer a{color:var(--dim)}
+  @media (max-width:640px){
+    .nav-links{display:none}
+    .grid{grid-template-columns:1fr}
+    .hero{padding-top:44px}
+    section.block{padding-top:40px}
+    .stage{height:232px}
+    .notch-expanded{padding:12px 16px 12px}
+    .n-art{width:54px;height:54px;font-size:22px}
+    .n-title{font-size:15px}
+    .n-head .when{font-size:11.5px}
+    th,td{padding:11px 12px;font-size:13px}
+  }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#atas"><span class="dot" aria-hidden="true"></span>Lilpray Notch Lite</a>
+    <nav class="nav-links" aria-label="Navigasi utama">
+      <a href="#fitur">Fitur</a>
+      <a href="#cara-pakai">Cara pakai</a>
+      <a href="#spesifikasi">Spesifikasi</a>
+      <a href="#download">Download</a>
+    </nav>
+    <a class="btn btn-light btn-sm" href="#download">Download .exe</a>
+  </div>
+</header>
+
+<main id="atas">
+  <section class="hero">
+    <div class="wrap">
+      <span class="badge">Native C++ &middot; Tanpa Electron &middot; 122 KB</span>
+      <h1>Jam dan lagu,<br>di notch kecil di atas layar.</h1>
+      <p class="lede">Hanya dua hal: waktu, dan apa yang sedang kamu dengarkan. Menempel rata di tepi atas layar, bisa digeser kalau menghalangi tab. Tidak ada lirik, widget, akun, atau hal lain yang mengganggu.</p>
+      <div class="hero-cta">
+        <a class="btn btn-light" href="https://github.com/apriandri/lilpray-notch-lite/actions/runs/48955550614/artifacts/16608643796">Download .exe &mdash; Windows</a>
+        <a class="btn btn-ghost" href="https://github.com/apriandri/lilpray-notch-lite">Lihat di GitHub</a>
+      </div>
+      <p class="hero-note">Windows 10 (17763+) dan Windows 11, 64-bit &middot; Single .exe portable, tanpa installer</p>
+    </div>
+  </section>
+
+  <section class="demo" aria-label="Demo notch">
+    <div class="wrap">
+      <div class="stage" id="stage">
+        <div class="notch-wrap" id="notchWrap">
+          <div class="notch" id="notch" role="button" tabindex="0" aria-label="Demo notch: hover untuk membuka, seret untuk menggeser, klik dua kali jadi garis tipis">
+            <div class="notch-inner">
+              <div class="notch-collapsed">
+                <span class="n-art-mini" aria-hidden="true"></span>
+                <span class="t" id="clockCollapsed">--:--</span>
+                <span class="song" id="songCollapsed">Paper Sky &mdash; Lumen Coast</span>
+                <span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+              </div>
+              <div class="notch-expanded">
+                <div class="n-head">
+                  <span class="ring" aria-hidden="true"><i></i></span>
+                  <span class="when"><span id="dateExpanded">Sat 12 Dec 2026</span><b id="clockExpanded">--:--</b></span>
+                  <span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                </div>
+                <div class="n-song">
+                  <div class="n-art" aria-hidden="true">&#9834;</div>
+                  <div style="min-width:0">
+                    <div class="n-title" id="trackTitle">Paper Sky</div>
+                    <div class="n-artist" id="trackArtist">Lumen Coast</div>
+                    <div class="n-app">Spotify</div>
+                  </div>
+                </div>
+                <div class="n-prog">
+                  <span class="n-track"><span class="n-fill" id="progFill"></span></span>
+                </div>
+                <div class="n-ctl">
+                  <span class="time" id="elapsed">03:13</span>
+                  <span class="btns">
+                    <button type="button" id="btnPrev" aria-label="Lagu sebelumnya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 6 3 12l8 6zM21 6l-8 6 8 6z"/></svg></button>
+                    <button type="button" class="play" id="btnPlay" aria-label="Jeda"><svg viewBox="0 0 24 24" aria-hidden="true" id="playIcon"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></button>
+                    <button type="button" id="btnNext" aria-label="Lagu berikutnya"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 6 8 6-8 6zM3 6l8 6-8 6z"/></svg></button>
+                  </span>
+                  <span class="time r" id="remaining">-01:03</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="demo-hint">Hover untuk membuka &middot; seret untuk menggeser sepanjang tepi atas &middot; klik dua kali jadi garis tipis &middot; demo interaktif, bukan tangkapan layar</p>
+    </div>
+  </section>
+
+  <section class="block" id="fitur">
+    <div class="wrap">
+      <h2>Semua yang kamu butuhkan, tidak lebih.</h2>
+      <p class="sub">Notch hitam menempel rata di tepi atas layar dengan sudut atas cekung, seperti notch asli. Sekali hover, langsung membesar.</p>
+      <div class="grid">
+        <div class="card"><div class="ic" aria-hidden="true">&#128336;</div><b>Jam</b><p><span id="clockCard">HH:MM</span> di pill kecil, tanggal dan jam di mode besar. Selalu terlihat di atas layar.</p></div>
+        <div class="card"><div class="ic" aria-hidden="true">&#9834;</div><b>Now Playing</b><p>Judul, artis, nama aplikasi, artwork, dan progress lagu dari Spotify, YouTube di browser, VLC, dan pemutar lain — lewat SMTC Windows.</p></div>
+        <div class="card"><div class="ic" aria-hidden="true">&#9198;</div><b>Kontrol</b><p>Prev, Play-Pause, dan Next langsung dari notch, tanpa perlu membuka aplikasi pemutarnya.</p></div>
+        <div class="card"><div class="ic" aria-hidden="true">&#8596;</div><b>Bisa digeser</b><p>Seret sepanjang tepi atas sampai tidak menutupi tab Chrome. Posisinya diingat setelah restart, dan menu tray <b>Posisi tengah</b> mengembalikannya ke tengah.</p></div>
+        <div class="card"><div class="ic" aria-hidden="true">&#9135;</div><b>Garis tipis</b><p>Klik dua kali dan notch menyusut jadi garis hitam tipis di tepi atas. Arahkan mouse ke garis itu untuk memunculkannya lagi.</p></div>
+        <div class="card"><div class="ic" aria-hidden="true">&#129702;</div><b>Ringan</b><p>Native C++ dengan Direct2D, satu file exe 122 KB. Tanpa installer, akun, atau internet. Opsi jalankan saat startup ada di menu tray, default mati.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="perbandingan">
+    <div class="wrap">
+      <h2>Kenapa Lite?</h2>
+      <p class="sub">Aplikasi notch aslinya besar karena membawa banyak fitur dan runtime web. Versi ini memangkas semuanya kecuali dua hal yang diminta.</p>
+      <table>
+        <thead><tr><th></th><th>Smart Notch asli</th><th>Lilpray Notch Lite</th></tr></thead>
+        <tbody>
+          <tr><th>Ukuran</th><td>&plusmn;400,7 MB</td><td><strong>122 KB</strong></td></tr>
+          <tr><th>Teknologi</th><td>Electron (Chromium)</td><td><strong>Native C++ (Direct2D + DirectWrite)</strong></td></tr>
+          <tr><th>Fitur</th><td>Lirik, widget, timer, Bluetooth, dan lainnya</td><td><strong>Jam + Now Playing saja</strong></td></tr>
+          <tr><th>Akun / internet</th><td>Tidak perlu akun</td><td><strong>Tidak perlu akun, tanpa internet</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="block" id="cara-pakai">
+    <div class="wrap">
+      <h2>Cara pakai</h2>
+      <p class="sub">Tidak ada installer dan tidak ada pengaturan yang wajib diubah. Jalankan, selesai.</p>
+      <ol class="steps">
+        <li><b>Jalankan</b> <code>LilprayNotchLite.exe</code>. Notch muncul menempel di tepi atas layar.</li>
+        <li><b>Arahkan mouse</b> ke notch untuk membuka tampilan besar; gerakkan mouse keluar, notch mengecil lagi.</li>
+        <li><b>Seret</b> notch ke kiri/kanan sepanjang tepi atas bila menutupi tab. Posisinya diingat.</li>
+        <li><b>Klik dua kali</b> untuk jadi garis tipis; arahkan mouse ke garis untuk kembali.</li>
+        <li><b>Klik kanan ikon tray</b> untuk Posisi tengah, Jalankan saat startup, atau Keluar.</li>
+      </ol>
+      <p class="sub" style="margin-top:20px"><b style="color:#fff">Cara menghapus:</b> klik kanan ikon tray &rarr; Keluar, lalu hapus file exe-nya. Tidak ada sisa folder atau data lain; satu-satunya entri registry adalah opsi startup bila kamu mengaktifkannya, dan itu terhapus saat opsinya dimatikan.</p>
+    </div>
+  </section>
+
+  <section class="block" id="spesifikasi">
+    <div class="wrap">
+      <h2>Spesifikasi minimum</h2>
+      <p class="sub">Cukup Windows modern 64-bit. Tidak ada runtime tambahan yang perlu dipasang.</p>
+      <ul class="spec">
+        <li><b>Sistem operasi</b><span>Windows 10 version 17763 (1809) atau lebih baru, 64-bit. Windows 11 didukung.</span></li>
+        <li><b>RAM</b><span>4 GB.</span></li>
+        <li><b>Ukuran aplikasi</b><span>122 KB (hasil build saat ini), satu file exe portable.</span></li>
+        <li><b>Tidak dibutuhkan</b><span>.NET, installer, akun, atau koneksi internet. Now Playing memakai SMTC bawaan Windows.</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="block" id="download">
+    <div class="wrap">
+      <div class="dl-box">
+        <h2>Download Lilpray Notch Lite</h2>
+        <p>Windows 10 (17763+) dan Windows 11, 64-bit &middot; Single .exe &middot; 122 KB &middot; Gratis</p>
+        <div class="dl-cta">
+          <a class="btn btn-light" href="https://github.com/apriandri/lilpray-notch-lite/actions/runs/48955550614/artifacts/16608643796">Download .exe &mdash; Windows</a>
+          <a class="btn btn-ghost" href="https://github.com/apriandri/lilpray-notch-lite">Lihat di GitHub</a>
+        </div>
+        <p class="fine">File exe dibagikan sebagai artifact GitHub Actions, yang kedaluwarsa sekitar 90 hari setelah build. Kalau tombol di atas sudah tidak aktif, unduh artifact build terbaru dari <a href="https://github.com/apriandri/lilpray-notch-lite/actions">halaman Actions</a> atau buka <a href="https://github.com/apriandri/lilpray-notch-lite">repo GitHub</a>-nya. Ekstrak zip-nya, lalu jalankan <code>LilprayNotchLite.exe</code>.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Lilpray Notch Lite &middot; <a href="https://github.com/apriandri/lilpray-notch-lite">github.com/apriandri/lilpray-notch-lite</a></span>
+    <span>Dibuat dari nol dengan C++ native. Bukan fork Smart Notch atau Nusa.</span>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+  var stage = document.getElementById("stage");
+  var wrap = document.getElementById("notchWrap");
+  var notch = document.getElementById("notch");
+  var clockCollapsed = document.getElementById("clockCollapsed");
+  var clockExpanded = document.getElementById("clockExpanded");
+  var clockCard = document.getElementById("clockCard");
+  var dateExpanded = document.getElementById("dateExpanded");
+  var songCollapsed = document.getElementById("songCollapsed");
+  var trackTitle = document.getElementById("trackTitle");
+  var trackArtist = document.getElementById("trackArtist");
+  var elapsedEl = document.getElementById("elapsed");
+  var remainingEl = document.getElementById("remaining");
+  var progFill = document.getElementById("progFill");
+  var btnPlay = document.getElementById("btnPlay");
+  var btnPrev = document.getElementById("btnPrev");
+  var btnNext = document.getElementById("btnNext");
+  var playIcon = document.getElementById("playIcon");
+
+  var tracks = [
+    { title: "Paper Sky", artist: "Lumen Coast", dur: 256, pos: 193 },
+    { title: "Summer Flows", artist: "Lumen Coast", dur: 214, pos: 0 },
+    { title: "Paper Birds", artist: "Lumen Coast", dur: 187, pos: 0 }
+  ];
+  var trackIndex = 0;
+  var playing = true;
+  var locked = false;
+  var slim = false;
+  var collapseTimer = null;
+  var slimTimer = null;
+  var slimReadyAt = 0;
+  var dx = 0;
+
+  function pad(n){ return (n < 10 ? "0" : "") + n; }
+  function fmt(sec){
+    sec = Math.max(0, Math.floor(sec));
+    return pad(Math.floor(sec / 60)) + ":" + pad(sec % 60);
+  }
+  function fmtRemaining(sec){
+    sec = Math.max(0, Math.floor(sec));
+    return "-" + pad(Math.floor(sec / 60)) + ":" + pad(sec % 60);
+  }
+  function updateClock(){
+    var now = new Date();
+    var hhmm = pad(now.getHours()) + ":" + pad(now.getMinutes());
+    clockCollapsed.textContent = hhmm;
+    clockExpanded.textContent = hhmm;
+    clockCard.textContent = hhmm;
+    try {
+      dateExpanded.textContent = now.toLocaleDateString("en-GB", {
+        weekday: "short", day: "2-digit", month: "short", year: "numeric"
+      });
+    } catch (e) {
+      dateExpanded.textContent = now.toDateString();
+    }
+  }
+  function updateTrack(){
+    var t = tracks[trackIndex];
+    trackTitle.textContent = t.title;
+    trackArtist.textContent = t.artist;
+    songCollapsed.textContent = t.title + " \u2014 " + t.artist;
+    elapsedEl.textContent = fmt(t.pos);
+    remainingEl.textContent = fmtRemaining(t.dur - t.pos);
+    progFill.style.width = (t.dur > 0 ? (t.pos / t.dur * 100) : 0) + "%";
+  }
+  function setPlaying(value){
+    playing = value;
+    if (playing) {
+      notch.classList.remove("paused");
+      playIcon.innerHTML = '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
+      btnPlay.setAttribute("aria-label", "Jeda");
+    } else {
+      notch.classList.add("paused");
+      playIcon.innerHTML = '<path d="M8 5v14l11-7z"/>';
+      btnPlay.setAttribute("aria-label", "Putar");
+    }
+  }
+  function expand(){ if (!slim) wrap.classList.add("expanded"); }
+  function collapse(){ if (!locked) wrap.classList.remove("expanded"); }
+  function setSlim(value){
+    slim = value;
+    wrap.classList.toggle("slim", slim);
+    if (slim) {
+      locked = false;
+      wrap.classList.remove("expanded");
+      slimReadyAt = Date.now() + 900;
+    }
+  }
+
+  notch.addEventListener("mouseenter", function(){
+    if (collapseTimer) { clearTimeout(collapseTimer); collapseTimer = null; }
+    if (slim) {
+      if (slimTimer) clearTimeout(slimTimer);
+      slimTimer = setTimeout(function(){
+        if (slim && Date.now() >= slimReadyAt) setSlim(false);
+      }, Math.max(0, slimReadyAt - Date.now()) + 60);
+      return;
+    }
+    expand();
+  });
+  notch.addEventListener("mouseleave", function(){
+    if (slimTimer) { clearTimeout(slimTimer); slimTimer = null; }
+    if (collapseTimer) clearTimeout(collapseTimer);
+    collapseTimer = setTimeout(collapse, 1500);
+  });
+  notch.addEventListener("dblclick", function(e){
+    if (e.target.closest("button")) return;
+    setSlim(!slim);
+  });
+  notch.addEventListener("keydown", function(e){
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (slim) { setSlim(false); return; }
+      locked = !locked;
+      if (locked) expand(); else collapse();
+    }
+  });
+
+  /* drag along the top edge (demo only; position is not saved here) */
+  var drag = null;
+  notch.addEventListener("pointerdown", function(e){
+    if (e.target.closest("button")) return;
+    drag = { startX: e.clientX, startDx: dx, moved: false };
+    notch.setPointerCapture(e.pointerId);
+  });
+  notch.addEventListener("pointermove", function(e){
+    if (!drag) return;
+    var delta = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(delta) <= 5) return;
+    drag.moved = true;
+    var maxDx = Math.max(0, (stage.clientWidth - wrap.offsetWidth) / 2 - 6);
+    dx = Math.max(-maxDx, Math.min(maxDx, drag.startDx + delta));
+    wrap.style.setProperty("--dx", dx + "px");
+  });
+  function endDrag(e){
+    if (!drag) return;
+    var wasDrag = drag.moved;
+    drag = null;
+    if (!wasDrag && !slim && !e.target.closest("button")) {
+      locked = !locked;
+      if (locked) expand(); else collapse();
+    }
+  }
+  notch.addEventListener("pointerup", endDrag);
+  notch.addEventListener("pointercancel", function(){ drag = null; });
+
+  btnPlay.addEventListener("click", function(e){ e.stopPropagation(); setPlaying(!playing); });
+  btnPrev.addEventListener("click", function(e){
+    e.stopPropagation();
+    if (tracks[trackIndex].pos > 3) { tracks[trackIndex].pos = 0; }
+    else { trackIndex = (trackIndex - 1 + tracks.length) % tracks.length; tracks[trackIndex].pos = 0; }
+    updateTrack();
+  });
+  btnNext.addEventListener("click", function(e){
+    e.stopPropagation();
+    trackIndex = (trackIndex + 1) % tracks.length;
+    tracks[trackIndex].pos = 0;
+    updateTrack();
+  });
+
+  updateClock();
+  updateTrack();
+  setPlaying(true);
+  setInterval(function(){
+    updateClock();
+    if (playing) {
+      var t = tracks[trackIndex];
+      t.pos += 1;
+      if (t.pos >= t.dur) {
+        trackIndex = (trackIndex + 1) % tracks.length;
+        tracks[trackIndex].pos = 0;
+      }
+      updateTrack();
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>
